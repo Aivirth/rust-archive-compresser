@@ -1,13 +1,13 @@
 [package]
-name = "archive-compresser"
-version = "0.1.0"
+name = "rust-archive-compresser"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "A small ratatui TUI that archives every selected first-level folder"
 license = "MIT"
 
 [[bin]]
-name = "archive-compresser"
+name = "rust-archive-compresser"
 path = "src/main.rs"
 
 [dependencies]
