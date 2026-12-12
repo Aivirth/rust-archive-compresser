@@ -5,7 +5,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use super::state::Pane;
 
 /// Width of the wide settings rail, including its border.
-pub const SETTINGS_WIDTH: u16 = 32;
+pub const SETTINGS_WIDTH: u16 = 36;
 
 /// Minimum width for the wide layout.
 pub const WIDE_MIN_WIDTH: u16 = 90;
@@ -126,7 +126,7 @@ mod tests {
         assert!(plan.wide);
         assert_eq!(plan.header.height, 4);
         assert_eq!(plan.content.height, 9);
-        assert_eq!(plan.table.width, 58);
+        assert_eq!(plan.table.width, 54);
         assert_eq!(plan.settings.width, SETTINGS_WIDTH);
         assert_eq!(plan.table.width + plan.settings.width, plan.content.width);
         assert_eq!(plan.table.height, plan.content.height);

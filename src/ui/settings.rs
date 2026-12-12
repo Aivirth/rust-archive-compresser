@@ -5,7 +5,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget};
 use ratatui_interact::components::{
     Button, ButtonState, ButtonStyle, ButtonVariant, CheckBox, CheckBoxState, CheckBoxStyle, Input,
     InputStyle,
@@ -44,6 +44,8 @@ pub fn draw(frame: &mut ratatui::Frame, app: &App, ui: &mut UiState, area: Rect)
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(BORDER))
+        // Keep labels, segments, and paths one cell clear of the side borders.
+        .padding(Padding::horizontal(1))
         .title(ratatui::text::Line::from(Span::styled(
             " SETTINGS ",
             Style::new().fg(MUTED).add_modifier(Modifier::BOLD),
