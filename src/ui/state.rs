@@ -1,5 +1,6 @@
 //! Interaction state for the TUI: pane, control focus, and click regions.
 
+use ratatui_interact::components::input::InputState;
 use ratatui_interact::state::FocusManager;
 use ratatui_interact::traits::ClickRegionRegistry;
 
@@ -23,8 +24,33 @@ pub enum Control {
     Compression,
     KeepRoot,
     Overwrite,
+    Output,
+    Root,
     PrimaryAction,
     SecondaryAction,
+}
+
+/// A path field that can be edited in the Settings pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathField {
+    Output,
+    Root,
+}
+
+impl PathField {
+    pub fn label(self) -> &'static str {
+        match self {
+            PathField::Output => "OUT",
+            PathField::Root => "ROOT",
+        }
+    }
+}
+
+/// The last failed path commit, shown in the status bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathError {
+    pub field: PathField,
+    pub message: String,
 }
 
 /// Something the mouse can point at.
@@ -35,11 +61,13 @@ pub enum ClickTarget {
     Control(Control),
 }
 
-static SELECTING_CONTROLS: [Control; 5] = [
+static SELECTING_CONTROLS: [Control; 7] = [
     Control::Format,
     Control::Compression,
     Control::KeepRoot,
     Control::Overwrite,
+    Control::Output,
+    Control::Root,
     Control::PrimaryAction,
 ];
 
@@ -61,6 +89,10 @@ pub struct UiState {
     pub pane: Pane,
     pub focus: FocusManager<Control>,
     pub clicks: ClickRegionRegistry<ClickTarget>,
+    pub output_input: InputState,
+    pub root_input: InputState,
+    pub editing: Option<PathField>,
+    pub error: Option<PathError>,
     last_phase: Option<Phase>,
     last_control: Option<Control>,
 }
@@ -71,6 +103,10 @@ impl UiState {
             pane: Pane::Folders,
             focus: FocusManager::new(),
             clicks: ClickRegionRegistry::new(),
+            output_input: InputState::empty(),
+            root_input: InputState::empty(),
+            editing: None,
+            error: None,
             last_phase: None,
             last_control: None,
         }
@@ -116,6 +152,53 @@ impl UiState {
         self.remember_focus();
     }
 
+    /// Mirror the app's paths into inputs that are not being edited.
+    pub fn sync_paths(&mut self, app: &App) {
+        let selecting = app.phase == Phase::Selecting;
+        self.output_input.enabled = selecting;
+        self.root_input.enabled = selecting;
+
+        if self.editing != Some(PathField::Output) {
+            let text = app.output_dir.display().to_string();
+            if self.output_input.text != text {
+                self.output_input.set_text(text);
+            }
+        }
+        if self.editing != Some(PathField::Root) {
+            let text = app.root.display().to_string();
+            if self.root_input.text != text {
+                self.root_input.set_text(text);
+            }
+        }
+    }
+
+    /// Start editing `field` from the app's current path.
+    pub fn start_editing(&mut self, app: &App, field: PathField) {
+        let text = match field {
+            PathField::Output => app.output_dir.display().to_string(),
+            PathField::Root => app.root.display().to_string(),
+        };
+        let input = self.input_mut(field);
+        input.set_text(text);
+        input.enabled = app.phase == Phase::Selecting;
+        self.editing = Some(field);
+        self.error = None;
+    }
+
+    pub fn input(&self, field: PathField) -> &InputState {
+        match field {
+            PathField::Output => &self.output_input,
+            PathField::Root => &self.root_input,
+        }
+    }
+
+    pub fn input_mut(&mut self, field: PathField) -> &mut InputState {
+        match field {
+            PathField::Output => &mut self.output_input,
+            PathField::Root => &mut self.root_input,
+        }
+    }
+
     fn remember_focus(&mut self) {
         if let Some(control) = self.focus.current() {
             self.last_control = Some(*control);
@@ -137,6 +220,11 @@ impl UiState {
             Some(control) if controls.contains(&control) => self.focus.set(control),
             Some(_) => self.pane = Pane::Folders,
             None => {}
+        }
+
+        if phase != Phase::Selecting {
+            self.editing = None;
+            self.error = None;
         }
 
         self.last_phase = Some(phase);

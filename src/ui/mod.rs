@@ -13,17 +13,17 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::app::{App, Folder, PathTarget, Phase, Status};
+use crate::app::{App, Folder, Phase, Status};
 use crate::archive::ArchiveFormat;
 
 mod layout;
 mod settings;
 mod state;
 
-use state::{Pane, UiState};
+use state::{Pane, PathField, UiState};
 
 const ACCENT: Color = Color::Rgb(94, 234, 212);
 const TEXT: Color = Color::Rgb(228, 228, 231);
@@ -121,25 +121,41 @@ fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent, wide: bool) {
         return;
     }
 
-    if app.path_editor.is_some() {
-        app.handle_key(key);
-        return;
-    }
-
     let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl_c || key.code == KeyCode::Char('q') {
+    if ctrl_c {
         app.handle_key(key);
         return;
     }
 
-    if wide && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-        ui.toggle_pane();
+    let editing = ui.editing.is_some();
+    if !editing && key.code == KeyCode::Char('q') {
+        app.handle_key(key);
         return;
     }
 
     if wide && ui.pane == Pane::Settings {
         settings::handle_key(app, ui, key);
         return;
+    }
+
+    if wide && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        ui.toggle_pane();
+        settings::start_editing_for_focus(app, ui);
+        return;
+    }
+
+    if wide && ui.pane == Pane::Folders && app.phase == Phase::Selecting {
+        match key.code {
+            KeyCode::Char('d') => {
+                settings::focus_path(app, ui, PathField::Output);
+                return;
+            }
+            KeyCode::Char('r') => {
+                settings::focus_path(app, ui, PathField::Root);
+                return;
+            }
+            _ => {}
+        }
     }
 
     app.handle_key(key);
@@ -184,98 +200,8 @@ fn draw(frame: &mut Frame, app: &mut App, ui: &mut UiState) {
     if plan.wide {
         settings::draw(frame, app, ui, plan.settings);
     }
-    draw_status(frame, app, plan.status);
+    draw_status(frame, app, ui, plan.status);
     draw_footer(frame, app, ui, plan.footer, plan.wide);
-    if app.path_editor.is_some() {
-        draw_path_editor(frame, app, area);
-    }
-}
-
-fn draw_path_editor(frame: &mut Frame, app: &App, area: Rect) {
-    let Some(editor) = app.path_editor.as_ref() else {
-        return;
-    };
-    let (title, prompt) = match editor.target {
-        PathTarget::Root => (" ROOT FOLDER ", "Archive folders from:"),
-        PathTarget::Output => (" OUTPUT FOLDER ", "Write new archives to:"),
-    };
-
-    let width = area.width.saturating_sub(8).clamp(40, 76);
-    let height = 8;
-    let popup = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 3,
-        width,
-        height,
-    );
-    frame.render_widget(Clear, popup);
-
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
-        .title(Line::from(Span::styled(
-            title,
-            Style::new()
-                .fg(Color::Rgb(8, 47, 45))
-                .bg(ACCENT)
-                .add_modifier(Modifier::BOLD),
-        )));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-    if inner.height < 6 || inner.width < 12 {
-        return;
-    }
-
-    let input_width = inner.width.saturating_sub(2) as usize;
-    let start = editor.cursor.saturating_sub(input_width.saturating_sub(1));
-    let end = (start + input_width).min(editor.input.len());
-    let before = editor.input[start..editor.cursor]
-        .iter()
-        .collect::<String>();
-    let after = editor.input[editor.cursor..end].iter().collect::<String>();
-
-    let detail = match &editor.error {
-        Some(error) => Line::from(Span::styled(
-            truncate_end(&format!("✕ {error}"), inner.width as usize),
-            Style::new().fg(DANGER),
-        )),
-        None => Line::from(Span::styled(
-            "~ = home · relative paths use current folder",
-            Style::new().fg(MUTED),
-        )),
-    };
-
-    let lines = vec![
-        Line::from(Span::styled(
-            prompt,
-            Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
-        )),
-        Line::default(),
-        Line::from(vec![
-            Span::styled("› ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled(before, Style::new().fg(TEXT)),
-            Span::styled(after, Style::new().fg(TEXT)),
-        ]),
-        detail,
-        Line::default(),
-        Line::from(vec![
-            Span::styled(
-                "enter",
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" save   ", Style::new().fg(MUTED)),
-            Span::styled("esc", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled(" cancel   ", Style::new().fg(MUTED)),
-            Span::styled(
-                "ctrl-u",
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" clear", Style::new().fg(MUTED)),
-        ]),
-    ];
-
-    frame.render_widget(Paragraph::new(lines), inner);
-    frame.set_cursor_position((inner.x + 2 + (editor.cursor - start) as u16, inner.y + 2));
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
@@ -686,7 +612,7 @@ fn right_cell(text: impl Into<String>, color: Color) -> Cell<'static> {
     )
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_status(frame: &mut Frame, app: &App, ui: &UiState, area: Rect) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(BORDER))
@@ -702,7 +628,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 
     let lines = match app.phase {
         Phase::Indexing => status_indexing(app),
-        Phase::Selecting => status_selecting(app),
+        Phase::Selecting => status_selecting(app, ui.error.as_ref()),
         Phase::Running => status_running(app, inner.width),
         Phase::Finished => status_finished(app, inner.width),
     };
@@ -792,7 +718,7 @@ fn status_indexing(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn status_selecting(app: &App) -> Vec<Line<'static>> {
+fn status_selecting(app: &App, error: Option<&state::PathError>) -> Vec<Line<'static>> {
     let mut lines = Vec::with_capacity(3);
     lines.push(Line::from(vec![
         Span::styled("SELECTED ", Style::new().fg(ACCENT)),
@@ -862,7 +788,15 @@ fn status_selecting(app: &App) -> Vec<Line<'static>> {
         None => Line::from(Span::styled("No folder selected.", Style::new().fg(MUTED))),
     });
 
-    lines.push(if let Some(notice) = &app.notice {
+    lines.push(if let Some(error) = error {
+        Line::from(vec![
+            Span::styled("✕ ", Style::new().fg(DANGER)),
+            Span::styled(
+                format!("{}: {}", error.field.label(), error.message),
+                Style::new().fg(DANGER),
+            ),
+        ])
+    } else if let Some(notice) = &app.notice {
         Line::from(Span::styled(notice.clone(), Style::new().fg(WARNING)))
     } else {
         Line::from(vec![
@@ -1500,10 +1434,11 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use tempfile::TempDir;
 
     use crate::app::Settings;
     use crate::archive::Compression;
-    use crate::ui::state::Control;
+    use crate::ui::state::{Control, PathField};
 
     #[test]
     fn formats_human_sizes() {
@@ -1587,7 +1522,24 @@ mod tests {
 
     #[test]
     fn keyboard_can_operate_the_settings_pane() {
-        let mut app = app_in(Phase::Selecting);
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        let output = temp.path().join("archives");
+        let mut app = App::new(
+            root.clone(),
+            output,
+            vec![root.join("alpha")],
+            Settings {
+                format: ArchiveFormat::Zip,
+                compression: Compression::Deflate,
+                overwrite: false,
+                include_root: true,
+            },
+        )
+        .unwrap();
+        app.shutdown();
+        app.phase = Phase::Selecting;
         let mut ui = UiState::new();
         ui.sync_phase(&app);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -1615,13 +1567,60 @@ mod tests {
         assert!(app.overwrite);
 
         handle_key(&mut app, &mut ui, key(KeyCode::Down), true);
+        assert_eq!(ui.focus.current(), Some(&Control::Output));
+        assert_eq!(ui.editing, Some(PathField::Output));
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Down), true);
+        assert_eq!(ui.focus.current(), Some(&Control::Root));
+        assert_eq!(ui.editing, Some(PathField::Root));
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Down), true);
         assert_eq!(ui.focus.current(), Some(&Control::PrimaryAction));
+        assert_eq!(ui.editing, None);
         handle_key(&mut app, &mut ui, key(KeyCode::Enter), true);
         assert_eq!(app.phase, Phase::Selecting);
         assert!(app.notice.is_some());
 
         handle_key(&mut app, &mut ui, key(KeyCode::Esc), true);
         assert_eq!(ui.pane, Pane::Folders);
+    }
+
+    #[test]
+    fn d_and_r_focus_the_path_inputs() {
+        let (_temp, mut app) = {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir_all(root.join("alpha")).unwrap();
+            let mut app = App::new(
+                root.clone(),
+                temp.path().join("archives"),
+                vec![root.join("alpha")],
+                Settings {
+                    format: ArchiveFormat::Zip,
+                    compression: Compression::Deflate,
+                    overwrite: false,
+                    include_root: true,
+                },
+            )
+            .unwrap();
+            app.shutdown();
+            app.phase = Phase::Selecting;
+            (temp, app)
+        };
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Char('d')), true);
+        assert_eq!(ui.pane, Pane::Settings);
+        assert_eq!(ui.focus.current(), Some(&Control::Output));
+        assert_eq!(ui.editing, Some(PathField::Output));
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Esc), true);
+        handle_key(&mut app, &mut ui, key(KeyCode::Tab), true);
+        handle_key(&mut app, &mut ui, key(KeyCode::Char('r')), true);
+        assert_eq!(ui.focus.current(), Some(&Control::Root));
+        assert_eq!(ui.editing, Some(PathField::Root));
     }
 
     #[test]

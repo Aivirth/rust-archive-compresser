@@ -7,11 +7,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
 use ratatui_interact::components::{
-    Button, ButtonState, ButtonStyle, ButtonVariant, CheckBox, CheckBoxState, CheckBoxStyle,
+    Button, ButtonState, ButtonStyle, ButtonVariant, CheckBox, CheckBoxState, CheckBoxStyle, Input,
+    InputStyle,
 };
 
-use super::state::{ClickTarget, Control, Pane, UiState};
-use super::{ACCENT, BORDER, DANGER, HIGHLIGHT, MUTED, SUCCESS, TEXT, WARNING, truncate_middle};
+use super::state::{ClickTarget, Control, Pane, PathError, PathField, UiState};
+use super::{ACCENT, BORDER, DANGER, HIGHLIGHT, MUTED, SUCCESS, TEXT, WARNING};
 use crate::app::{App, Phase, UiAction};
 use crate::archive::{ArchiveFormat, Compression};
 
@@ -38,6 +39,8 @@ const ROWS: [Row; 7] = [
 
 /// Draw the Settings rail and register its click regions.
 pub fn draw(frame: &mut ratatui::Frame, app: &App, ui: &mut UiState, area: Rect) {
+    ui.sync_paths(app);
+
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(BORDER))
@@ -57,7 +60,6 @@ pub fn draw(frame: &mut ratatui::Frame, app: &App, ui: &mut UiState, area: Rect)
         None
     };
     let rows = control_rows(inner);
-    let buf = frame.buffer_mut();
 
     for (index, slot) in rows.into_iter().enumerate() {
         let Some(rect) = slot else {
@@ -68,6 +70,7 @@ pub fn draw(frame: &mut ratatui::Frame, app: &App, ui: &mut UiState, area: Rect)
             Row::Control(control) => {
                 let enabled = control_enabled(app, control);
                 let row_focused = focused == Some(control);
+                let buf = frame.buffer_mut();
                 if row_focused {
                     buf.set_style(rect, Style::new().bg(HIGHLIGHT));
                 }
@@ -82,46 +85,206 @@ pub fn draw(frame: &mut ratatui::Frame, app: &App, ui: &mut UiState, area: Rect)
                     Control::Overwrite => {
                         draw_checkbox(buf, ui, rect, app, Control::Overwrite, row_focused);
                     }
+                    Control::Output | Control::Root => {}
                     Control::PrimaryAction | Control::SecondaryAction => {}
                 }
             }
-            Row::Output => draw_path(
-                buf,
-                rect,
-                "OUT",
-                &app.output_dir.display().to_string(),
-                app.phase == Phase::Selecting,
-            ),
-            Row::Root => draw_path(
-                buf,
-                rect,
-                "ROOT",
-                &app.root.display().to_string(),
-                app.phase == Phase::Selecting,
-            ),
-            Row::Actions => draw_actions(buf, ui, rect, app, focused),
+            Row::Output => draw_path(frame, ui, rect, PathField::Output, app, focused),
+            Row::Root => draw_path(frame, ui, rect, PathField::Root, app, focused),
+            Row::Actions => {
+                let buf = frame.buffer_mut();
+                draw_actions(buf, ui, rect, app, focused);
+            }
         }
     }
 }
 
 /// Handle a key while the Settings pane owns focus.
 pub fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent) {
+    if ui.editing.is_some() {
+        handle_path_key(app, ui, key);
+        return;
+    }
+
     match key.code {
-        KeyCode::Up => ui.focus_previous_control(),
-        KeyCode::Down => ui.focus_next_control(),
-        KeyCode::Left => change_segment(app, ui, false),
-        KeyCode::Right => change_segment(app, ui, true),
-        KeyCode::Enter | KeyCode::Char(' ') => activate(app, ui),
-        KeyCode::Esc => match app.phase {
-            Phase::Selecting | Phase::Finished => ui.toggle_pane(),
-            Phase::Indexing => {
-                let _ = app.apply_action(UiAction::StopScan);
+        KeyCode::Up => {
+            ui.focus_previous_control();
+            start_editing_for_focus(app, ui);
+        }
+        KeyCode::Down => {
+            ui.focus_next_control();
+            start_editing_for_focus(app, ui);
+        }
+        KeyCode::Left => {
+            if start_editing(app, ui) {
+                if let Some(field) = ui.editing {
+                    ui.input_mut(field).move_left();
+                }
+            } else {
+                change_segment(app, ui, false);
             }
-            Phase::Running => {
-                let _ = app.apply_action(UiAction::Cancel);
+        }
+        KeyCode::Right => {
+            if start_editing(app, ui) {
+                if let Some(field) = ui.editing {
+                    ui.input_mut(field).move_right();
+                }
+            } else {
+                change_segment(app, ui, true);
             }
-        },
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            if path_field(ui.focus.current()).is_some() {
+                ui.sync_paths(app);
+                commit_path(app, ui, true);
+            } else {
+                activate(app, ui);
+            }
+        }
+        KeyCode::Tab | KeyCode::BackTab => ui.toggle_pane(),
+        KeyCode::Esc => escape(app, ui),
         _ => {}
+    }
+}
+
+fn handle_path_key(app: &mut App, ui: &mut UiState, key: KeyEvent) {
+    let Some(field) = ui.editing else {
+        return;
+    };
+    let control = key
+        .modifiers
+        .contains(crossterm::event::KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(crossterm::event::KeyModifiers::ALT);
+
+    match key.code {
+        KeyCode::Esc => {
+            ui.editing = None;
+            ui.error = None;
+            ui.sync_paths(app);
+        }
+        KeyCode::Enter => {
+            commit_path(app, ui, true);
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            if commit_path(app, ui, false) {
+                ui.toggle_pane();
+            }
+        }
+        KeyCode::Up => {
+            if commit_path(app, ui, false) {
+                ui.focus_previous_control();
+                start_editing_for_focus(app, ui);
+            }
+        }
+        KeyCode::Down => {
+            if commit_path(app, ui, false) {
+                ui.focus_next_control();
+                start_editing_for_focus(app, ui);
+            }
+        }
+        KeyCode::Backspace => {
+            ui.input_mut(field).delete_char_backward();
+        }
+        KeyCode::Delete => {
+            ui.input_mut(field).delete_char_forward();
+        }
+        KeyCode::Left => ui.input_mut(field).move_left(),
+        KeyCode::Right => ui.input_mut(field).move_right(),
+        KeyCode::Home => ui.input_mut(field).move_home(),
+        KeyCode::End => ui.input_mut(field).move_end(),
+        KeyCode::Char('a') if control => ui.input_mut(field).move_home(),
+        KeyCode::Char('e') if control => ui.input_mut(field).move_end(),
+        KeyCode::Char('u') if control => ui.input_mut(field).clear(),
+        KeyCode::Char(character) if !control && !alt => ui.input_mut(field).insert_char(character),
+        _ => {}
+    }
+}
+
+fn escape(app: &mut App, ui: &mut UiState) {
+    match app.phase {
+        Phase::Selecting | Phase::Finished => ui.toggle_pane(),
+        Phase::Indexing => {
+            let _ = app.apply_action(UiAction::StopScan);
+        }
+        Phase::Running => {
+            let _ = app.apply_action(UiAction::Cancel);
+        }
+    }
+}
+
+/// Focus the output or root row and start editing it.
+pub fn focus_path(app: &mut App, ui: &mut UiState, field: PathField) {
+    ui.pane = Pane::Settings;
+    ui.focus_control(match field {
+        PathField::Output => Control::Output,
+        PathField::Root => Control::Root,
+    });
+    ui.start_editing(app, field);
+}
+
+/// Begin editing when the focused control is a path row.
+pub fn start_editing_for_focus(app: &App, ui: &mut UiState) {
+    if ui.pane != Pane::Settings || ui.editing.is_some() {
+        return;
+    }
+    if let Some(field) = path_field(ui.focus.current()) {
+        ui.start_editing(app, field);
+    }
+}
+
+fn start_editing(app: &App, ui: &mut UiState) -> bool {
+    let Some(field) = path_field(ui.focus.current()) else {
+        return false;
+    };
+    ui.start_editing(app, field);
+    true
+}
+
+fn path_field(control: Option<&Control>) -> Option<PathField> {
+    match control {
+        Some(Control::Output) => Some(PathField::Output),
+        Some(Control::Root) => Some(PathField::Root),
+        _ => None,
+    }
+}
+
+/// Commit the working copy. Returns whether navigation may continue.
+fn commit_path(app: &mut App, ui: &mut UiState, keep_editing: bool) -> bool {
+    let Some(field) = ui.editing else {
+        return true;
+    };
+    let input = ui.input(field).text().to_owned();
+    let action = match field {
+        PathField::Output => UiAction::SetOutputDir(input),
+        PathField::Root => UiAction::SetRootDir(input),
+    };
+
+    match app.apply_action(action) {
+        Ok(()) => {
+            ui.error = None;
+            if app.phase != Phase::Selecting {
+                ui.editing = None;
+                ui.pane = Pane::Folders;
+                ui.sync_phase(app);
+                return false;
+            }
+            if keep_editing {
+                ui.sync_paths(app);
+                ui.editing = Some(field);
+                ui.input_mut(field).move_end();
+            } else {
+                ui.editing = None;
+                ui.sync_paths(app);
+            }
+            true
+        }
+        Err(error) => {
+            ui.error = Some(PathError {
+                field,
+                message: format!("{error:#}"),
+            });
+            false
+        }
     }
 }
 
@@ -129,7 +292,11 @@ fn control_enabled(app: &App, control: Control) -> bool {
     match control {
         Control::PrimaryAction | Control::SecondaryAction => true,
         Control::Compression => app.phase == Phase::Selecting && app.format == ArchiveFormat::Zip,
-        Control::Format | Control::KeepRoot | Control::Overwrite => app.phase == Phase::Selecting,
+        Control::Format
+        | Control::KeepRoot
+        | Control::Overwrite
+        | Control::Output
+        | Control::Root => app.phase == Phase::Selecting,
     }
 }
 
@@ -278,20 +445,74 @@ fn draw_checkbox(
     }
 }
 
-fn draw_path(buf: &mut Buffer, rect: Rect, label: &'static str, value: &str, active: bool) {
+fn draw_path(
+    frame: &mut ratatui::Frame,
+    ui: &mut UiState,
+    rect: Rect,
+    field: PathField,
+    app: &App,
+    focused: Option<Control>,
+) {
+    let enabled = app.phase == Phase::Selecting;
+    let editing = ui.editing == Some(field);
+    let has_error = ui.error.as_ref().is_some_and(|error| error.field == field);
+    let row_focused = focused
+        == Some(match field {
+            PathField::Output => Control::Output,
+            PathField::Root => Control::Root,
+        });
+    if row_focused {
+        frame
+            .buffer_mut()
+            .set_style(rect, Style::new().bg(HIGHLIGHT));
+    }
+
     let label_area = Rect::new(rect.x, rect.y, LABEL_WIDTH.min(rect.width), 1);
-    Paragraph::new(Span::styled(label, Style::new().fg(ACCENT))).render(label_area, buf);
+    let label_style = if has_error {
+        Style::new().fg(DANGER).add_modifier(Modifier::BOLD)
+    } else if !enabled {
+        Style::new().fg(MUTED)
+    } else if row_focused {
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(TEXT)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(field.label(), label_style)),
+        label_area,
+    );
 
     let area = value_area(rect);
     if area.width == 0 {
         return;
     }
-    let text = truncate_middle(value, area.width as usize);
-    Paragraph::new(Span::styled(
-        text,
-        Style::new().fg(if active { TEXT } else { MUTED }),
-    ))
-    .render(area, buf);
+
+    let state = ui.input_mut(field);
+    state.enabled = enabled;
+    state.focused = editing;
+    let text_color = if has_error {
+        DANGER
+    } else if enabled {
+        TEXT
+    } else {
+        MUTED
+    };
+    let style = InputStyle::default()
+        .text_fg(text_color)
+        .cursor_fg(if has_error { DANGER } else { ACCENT });
+    let region = Input::new(ui.input(field))
+        .with_border(false)
+        .style(style)
+        .render_stateful(frame, area);
+    if enabled {
+        ui.clicks.register(
+            region.area,
+            ClickTarget::Control(match field {
+                PathField::Output => Control::Output,
+                PathField::Root => Control::Root,
+            }),
+        );
+    }
 }
 
 fn draw_actions(
@@ -470,6 +691,7 @@ fn activate(app: &mut App, ui: &UiState) {
         }
         Control::KeepRoot => app.apply_action(UiAction::ToggleIncludeRoot),
         Control::Overwrite => app.apply_action(UiAction::ToggleOverwrite),
+        Control::Output | Control::Root => Ok(()),
         Control::PrimaryAction => app.apply_action(primary_action_for(app.phase)),
         Control::SecondaryAction => app.apply_action(UiAction::StopScan),
     };
@@ -496,5 +718,120 @@ mod tests {
 
         assert!(rows.iter().all(Option::is_some));
         assert_eq!(ys, [0, 1, 3, 4, 5, 6, 8]);
+    }
+
+    fn temp_app(folders: &[&str]) -> (tempfile::TempDir, App) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        let mut paths = Vec::new();
+        for folder in folders {
+            let path = root.join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            paths.push(path);
+        }
+        let mut app = App::new(
+            root.clone(),
+            temp.path().join("archives"),
+            paths,
+            crate::app::Settings {
+                format: ArchiveFormat::Zip,
+                compression: Compression::Deflate,
+                overwrite: false,
+                include_root: true,
+            },
+        )
+        .unwrap();
+        app.shutdown();
+        app.phase = Phase::Selecting;
+        (temp, app)
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    fn editing_output(app: &App) -> UiState {
+        let mut ui = UiState::new();
+        ui.sync_phase(app);
+        ui.pane = Pane::Settings;
+        ui.focus_control(Control::Output);
+        ui.start_editing(app, PathField::Output);
+        ui
+    }
+
+    #[test]
+    fn enter_commits_a_valid_path_and_keeps_editing() {
+        let (temp, mut app) = temp_app(&["alpha"]);
+        let mut ui = editing_output(&app);
+        let new_output = temp.path().join("new-output");
+        ui.input_mut(PathField::Output)
+            .set_text(new_output.display().to_string());
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Enter));
+
+        assert_eq!(ui.editing, Some(PathField::Output));
+        assert!(ui.error.is_none());
+        assert_eq!(app.output_dir, std::fs::canonicalize(&new_output).unwrap());
+    }
+
+    #[test]
+    fn esc_reverts_the_working_copy() {
+        let (_temp, mut app) = temp_app(&["alpha"]);
+        let mut ui = editing_output(&app);
+        ui.input_mut(PathField::Output).set_text("/somewhere/else");
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Esc));
+
+        assert_eq!(ui.editing, None);
+        assert!(ui.error.is_none());
+        ui.sync_paths(&app);
+        assert_eq!(ui.output_input.text, app.output_dir.display().to_string());
+    }
+
+    #[test]
+    fn an_invalid_path_keeps_the_focus_and_the_error() {
+        let (_temp, mut app) = temp_app(&["alpha"]);
+        let output = app.output_dir.clone();
+        let mut ui = editing_output(&app);
+        ui.input_mut(PathField::Output).clear();
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Down));
+
+        assert_eq!(ui.focus.current(), Some(&Control::Output));
+        assert_eq!(ui.editing, Some(PathField::Output));
+        assert!(ui.error.is_some());
+        assert_eq!(app.output_dir, output);
+    }
+
+    #[test]
+    fn moving_focus_commits_first() {
+        let (_temp, mut app) = temp_app(&["alpha"]);
+        let mut ui = editing_output(&app);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Down));
+
+        assert_eq!(ui.focus.current(), Some(&Control::Root));
+        assert_eq!(ui.editing, Some(PathField::Root));
+        assert!(ui.error.is_none());
+    }
+
+    #[test]
+    fn a_reindexing_commit_returns_focus_to_the_table() {
+        let (temp, mut app) = temp_app(&["alpha"]);
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(other.join("beta")).unwrap();
+        let mut ui = editing_output(&app);
+        ui.pane = Pane::Settings;
+        ui.focus_control(Control::Root);
+        ui.start_editing(&app, PathField::Root);
+        ui.input_mut(PathField::Root)
+            .set_text(other.display().to_string());
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Enter));
+
+        assert_eq!(app.phase, Phase::Indexing);
+        assert_eq!(ui.pane, Pane::Folders);
+        assert_eq!(ui.editing, None);
+        app.shutdown();
     }
 }

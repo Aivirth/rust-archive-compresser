@@ -116,88 +116,20 @@ pub struct Settings {
     pub include_root: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathTarget {
-    Root,
-    Output,
-}
-
-pub struct PathEditor {
-    pub target: PathTarget,
-    pub input: Vec<char>,
-    pub cursor: usize,
-    pub error: Option<String>,
-}
-
 /// A settings change requested by the interface.
-///
-/// Path actions are added in issue 03, once the inline inputs exist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     SetFormat(ArchiveFormat),
     SetCompression(Compression),
     ToggleIncludeRoot,
     ToggleOverwrite,
+    SetOutputDir(String),
+    SetRootDir(String),
     Start,
     Cancel,
     ToggleScanPause,
     StopScan,
     ResetForSelection,
-}
-
-impl PathEditor {
-    fn new(target: PathTarget, value: &str) -> Self {
-        let input = value.chars().collect::<Vec<_>>();
-        Self {
-            target,
-            cursor: input.len(),
-            input,
-            error: None,
-        }
-    }
-
-    pub fn text(&self) -> String {
-        self.input.iter().collect()
-    }
-
-    fn insert(&mut self, character: char) {
-        self.input.insert(self.cursor, character);
-        self.cursor += 1;
-    }
-
-    fn backspace(&mut self) {
-        if self.cursor > 0 {
-            self.cursor -= 1;
-            self.input.remove(self.cursor);
-        }
-    }
-
-    fn delete(&mut self) {
-        if self.cursor < self.input.len() {
-            self.input.remove(self.cursor);
-        }
-    }
-
-    fn left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
-    }
-
-    fn right(&mut self) {
-        self.cursor = (self.cursor + 1).min(self.input.len());
-    }
-
-    fn home(&mut self) {
-        self.cursor = 0;
-    }
-
-    fn end(&mut self) {
-        self.cursor = self.input.len();
-    }
-
-    fn clear(&mut self) {
-        self.input.clear();
-        self.cursor = 0;
-    }
 }
 
 pub struct App {
@@ -212,7 +144,6 @@ pub struct App {
     pub cursor: usize,
     pub table_state: TableState,
     pub notice: Option<String>,
-    pub path_editor: Option<PathEditor>,
     pub tick: u64,
     pub current_index: Option<usize>,
     pub cancel_requested: bool,
@@ -367,7 +298,6 @@ impl App {
             cursor: 0,
             table_state,
             notice: None,
-            path_editor: None,
             tick: 0,
             current_index: None,
             cancel_requested: false,
@@ -432,6 +362,20 @@ impl App {
                     self.notice = None;
                 }
             }
+            UiAction::SetOutputDir(input) => {
+                if self.phase != Phase::Selecting {
+                    return Ok(());
+                }
+                let notice = self.change_output_dir(&input)?;
+                self.notice = Some(notice);
+            }
+            UiAction::SetRootDir(input) => {
+                if self.phase != Phase::Selecting {
+                    return Ok(());
+                }
+                let notice = self.change_root(&input)?;
+                self.notice = Some(notice);
+            }
             UiAction::Start => {
                 if self.phase == Phase::Selecting {
                     self.start_run();
@@ -461,11 +405,6 @@ impl App {
 
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-
-        if self.path_editor.is_some() {
-            self.handle_path_editor_key(key, ctrl_c);
-            return;
-        }
 
         match self.phase {
             Phase::Indexing => self.handle_indexing_key(key, ctrl_c),
@@ -609,87 +548,11 @@ impl App {
             KeyCode::Char('o') => {
                 let _ = self.apply_action(UiAction::ToggleOverwrite);
             }
-            KeyCode::Char('d') => self.open_path_editor(PathTarget::Output),
-            KeyCode::Char('r') => self.open_path_editor(PathTarget::Root),
             KeyCode::Char('s') => self.resume_scan(),
             KeyCode::Enter => {
                 let _ = self.apply_action(UiAction::Start);
             }
             _ => {}
-        }
-    }
-
-    fn open_path_editor(&mut self, target: PathTarget) {
-        let value = match target {
-            PathTarget::Root => &self.root,
-            PathTarget::Output => &self.output_dir,
-        };
-        self.path_editor = Some(PathEditor::new(target, &value.display().to_string()));
-        self.notice = None;
-    }
-
-    fn handle_path_editor_key(&mut self, key: KeyEvent, ctrl_c: bool) {
-        if ctrl_c {
-            self.path_editor = None;
-            return;
-        }
-
-        match key.code {
-            KeyCode::Esc => {
-                self.path_editor = None;
-                return;
-            }
-            KeyCode::Enter => {
-                self.apply_path_editor();
-                return;
-            }
-            _ => {}
-        }
-
-        let Some(editor) = self.path_editor.as_mut() else {
-            return;
-        };
-
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Backspace => editor.backspace(),
-            KeyCode::Delete => editor.delete(),
-            KeyCode::Left => editor.left(),
-            KeyCode::Right => editor.right(),
-            KeyCode::Home => editor.home(),
-            KeyCode::End => editor.end(),
-            KeyCode::Char('a') if control => editor.home(),
-            KeyCode::Char('e') if control => editor.end(),
-            KeyCode::Char('u') if control => editor.clear(),
-            KeyCode::Char(character) if !control && !alt => editor.insert(character),
-            _ => {}
-        }
-    }
-
-    fn apply_path_editor(&mut self) {
-        let Some((target, input)) = self
-            .path_editor
-            .as_ref()
-            .map(|editor| (editor.target, editor.text()))
-        else {
-            return;
-        };
-
-        let result = match target {
-            PathTarget::Root => self.change_root(&input),
-            PathTarget::Output => self.change_output_dir(&input),
-        };
-        match result {
-            Ok(notice) => {
-                self.path_editor = None;
-                self.notice = Some(notice);
-            }
-            Err(error) => {
-                if let Some(editor) = self.path_editor.as_mut() {
-                    editor.error = Some(format!("{error:#}"));
-                }
-            }
         }
     }
 
@@ -1493,32 +1356,6 @@ mod tests {
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(names, ["alpha", "beta"]);
-    }
-
-    #[test]
-    fn path_editor_edits_at_cursor() {
-        let mut editor = PathEditor::new(PathTarget::Output, "abcd");
-        editor.left();
-        editor.left();
-        editor.insert('X');
-        assert_eq!(editor.text(), "abXcd");
-        assert_eq!(editor.cursor, 3);
-
-        editor.backspace();
-        assert_eq!(editor.text(), "abcd");
-
-        editor.delete();
-        assert_eq!(editor.text(), "abd");
-
-        editor.home();
-        editor.insert('>');
-        assert_eq!(editor.text(), ">abd");
-        editor.end();
-        assert_eq!(editor.cursor, 4);
-
-        editor.clear();
-        assert_eq!(editor.text(), "");
-        assert_eq!(editor.cursor, 0);
     }
 
     #[test]

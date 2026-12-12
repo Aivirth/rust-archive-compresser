@@ -1,6 +1,6 @@
 # 03 — Inline path inputs
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: 02
 
@@ -70,3 +70,30 @@ editor.
 - Side effects from a successful commit (reindex notice, folder list changes)
   are already handled by `change_output_dir` / `change_root`; do not duplicate
   them in the UI.
+
+## Comments
+
+The modal editor is gone: `PathTarget`, `PathEditor`, `App.path_editor`, and the
+`draw_path_editor` popup were removed from `app.rs` and `ui/mod.rs`. `OUT` and
+`ROOT` now render through the crate's borderless `Input` and are the fifth and
+sixth entries in the `Selecting` focus list, before the primary action.
+
+`UiState` owns `output_input`/`root_input`, `editing: Option<PathField>`, and
+`error: Option<PathError>`. Paths mirror `App` every frame unless their row is
+being edited; `d`/`r` (wide, table focus, `Selecting`) jump straight into the
+corresponding input. Focusing a path row via Up/Down also starts editing.
+
+Commit rules are as specified: Enter commits and keeps editing with the
+canonical path; Esc reverts and stays; Up/Down/Tab commit before moving, and an
+invalid path keeps focus and shows the error. A commit that restarts indexing
+clears editing, returns the pane to the table, and lets `sync_phase` rebuild
+focus. Path errors appear on the status line's last row with the row tinted in
+the danger colour.
+
+One deviation: `d`/`r` are intercepted only in the wide layout. Narrow terminals
+have no Settings pane until issue 04, so path editing is temporarily unavailable
+there (it was modal before this issue). Issue 04 is expected to restore it.
+
+Verification: `cargo test` (54 passed; new commit, revert, invalid-input,
+focus-movement, reindex-focus, and d/r tests), `cargo clippy --all-targets -- -D
+warnings`, `cargo fmt --check`.
