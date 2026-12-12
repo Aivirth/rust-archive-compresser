@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      include_windows:
+        description: Build and test on Windows
+        type: boolean
+        default: false
+      include_macos:
+        description: Build and test on macOS
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Linux is the required gate: formatting, linting, tests and a release
+  # build must all pass here before anything else matters.
+  linux:
+    name: Linux (fmt, clippy, test, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Smoke-test the binary
+        run: |
+          ./target/release/rust-archive-compresser --version
+          ./target/release/rust-archive-compresser --help > /dev/null
+
+  # Windows and macOS are optional in CI: they only run when this workflow
+  # is started manually with the matching checkbox ticked.
+  windows:
+    name: Windows (test, build)
+    if: github.event_name == 'workflow_dispatch' && inputs.include_windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Smoke-test the binary
+        run: |
+          & ./target/release/rust-archive-compresser.exe --version
+          & ./target/release/rust-archive-compresser.exe --help > $null
+
+  macos:
+    name: macOS (test, build)
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Smoke-test the binary
+        run: |
+          ./target/release/rust-archive-compresser --version
+          ./target/release/rust-archive-compresser --help > /dev/null

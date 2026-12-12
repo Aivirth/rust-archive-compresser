@@ -44,13 +44,18 @@ its own archive, with live per-folder and overall progress.
 
 ## Install
 
-Requires Rust 1.89 or newer.
+Download a prebuilt archive from the GitHub Releases page:
+Linux and macOS get a `.tar.gz`, Windows a `.zip`, each containing the
+`rust-archive-compresser` binary (plus this README and the LICENSE).
+Verify it against `SHA256SUMS.txt` from the same release if you like.
+
+Or build from source — requires Rust 1.89 or newer:
 
 ```bash
 cargo install --path .
 # or
 cargo build --release
-./target/release/archive-compresser ~/Photos
+./target/release/rust-archive-compresser ~/Photos
 ```
 
 ## Usage
