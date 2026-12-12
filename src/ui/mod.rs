@@ -13,7 +13,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table};
 use ratatui::{Frame, Terminal};
 
 use crate::app::{App, Folder, Phase, Status};
@@ -89,6 +89,9 @@ fn event_loop(
 ) -> Result<()> {
     loop {
         app.on_tick();
+        if let Ok(size) = terminal.size() {
+            ui.wide = layout::is_wide(size.width, size.height);
+        }
         ui.sync_phase(app);
         terminal
             .draw(|frame| draw(frame, app, ui))
@@ -116,7 +119,7 @@ fn event_loop(
     Ok(())
 }
 
-fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent, wide: bool) {
+fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent, _wide: bool) {
     if key.kind != KeyEventKind::Press {
         return;
     }
@@ -133,18 +136,18 @@ fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent, wide: bool) {
         return;
     }
 
-    if wide && ui.pane == Pane::Settings {
+    if ui.pane == Pane::Settings {
         settings::handle_key(app, ui, key);
         return;
     }
 
-    if wide && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
         ui.toggle_pane();
         settings::start_editing_for_focus(app, ui);
         return;
     }
 
-    if wide && ui.pane == Pane::Folders && app.phase == Phase::Selecting {
+    if ui.pane == Pane::Folders && app.phase == Phase::Selecting {
         match key.code {
             KeyCode::Char('d') => {
                 settings::focus_path(app, ui, PathField::Output);
@@ -188,24 +191,38 @@ fn draw(frame: &mut Frame, app: &mut App, ui: &mut UiState) {
         return;
     }
 
-    let plan = layout::plan(area);
-    debug_assert_eq!(plan.content.width, plan.table.width + plan.settings.width);
-    debug_assert_eq!(plan.content.height, plan.table.height);
-    if !plan.wide && ui.pane == Pane::Settings {
-        ui.pane = Pane::Folders;
+    let plan = layout::plan(area, ui.pane);
+    ui.wide = plan.wide;
+    match plan.mode {
+        layout::Mode::Wide => {
+            debug_assert_eq!(plan.content.width, plan.table.width + plan.settings.width);
+            debug_assert_eq!(plan.content.height, plan.table.height);
+        }
+        layout::Mode::NarrowFolders => debug_assert_eq!(plan.table, plan.content),
+        layout::Mode::NarrowSettings => debug_assert_eq!(plan.settings, plan.content),
     }
 
-    draw_header(frame, app, plan.header, plan.wide);
-    draw_table(frame, app, ui, plan.table);
-    if plan.wide {
-        settings::draw(frame, app, ui, plan.settings);
+    draw_header(frame, app, ui, plan.header, plan.wide);
+    match plan.mode {
+        layout::Mode::Wide => {
+            draw_table(frame, app, ui, plan.table);
+            settings::draw(frame, app, ui, plan.settings);
+            draw_status(frame, app, ui, plan.status);
+        }
+        layout::Mode::NarrowFolders => {
+            draw_table(frame, app, ui, plan.table);
+            draw_status(frame, app, ui, plan.status);
+        }
+        layout::Mode::NarrowSettings => {
+            settings::draw(frame, app, ui, plan.settings);
+        }
     }
-    draw_status(frame, app, ui, plan.status);
     draw_footer(frame, app, ui, plan.footer, plan.wide);
 }
 
-fn draw_header(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
-    let title = Line::from(vec![
+fn draw_header(frame: &mut Frame, app: &App, ui: &mut UiState, area: Rect, wide: bool) {
+    let format_text = format!(" {} ", app.format.label());
+    let mut title_spans = vec![
         Span::styled(
             " ARCHIVER ",
             Style::new()
@@ -214,10 +231,46 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" {} ", app.format.label()),
+            format_text.clone(),
             Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
-    ]);
+    ];
+
+    if wide {
+        ui.folders_tab = Rect::default();
+        ui.settings_tab = Rect::default();
+    } else {
+        title_spans.push(Span::raw("  "));
+        let folders_label = " FOLDERS ";
+        let settings_label = " SETTINGS ";
+        let tab_style = |active: bool| {
+            if active {
+                Style::new()
+                    .fg(Color::Rgb(8, 47, 45))
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(MUTED).add_modifier(Modifier::BOLD)
+            }
+        };
+        title_spans.push(Span::styled(
+            folders_label,
+            tab_style(ui.pane == Pane::Folders),
+        ));
+        title_spans.push(Span::styled(" · ", Style::new().fg(BORDER)));
+        title_spans.push(Span::styled(
+            settings_label,
+            tab_style(ui.pane == Pane::Settings),
+        ));
+
+        let mut x = area.x + 1 + " ARCHIVER ".len() as u16 + format_text.len() as u16 + 2;
+        let folders_width = folders_label.len() as u16;
+        ui.folders_tab = Rect::new(x, area.y, folders_width, 1);
+        x += folders_width + 3;
+        ui.settings_tab = Rect::new(x, area.y, settings_label.len() as u16, 1);
+    }
+
+    let title = Line::from(title_spans);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(BORDER))
@@ -231,7 +284,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
     let root = app.root.display().to_string();
     let output = app.output_dir.display().to_string();
 
-    let lines = if wide {
+    let lines = if inner.height >= 2 {
         vec![
             Line::from(vec![
                 Span::styled("ROOT ", Style::new().fg(ACCENT)),
@@ -249,53 +302,14 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
             ]),
         ]
     } else {
-        let settings = format!(
-            "{} · {} · {} · {}",
-            app.format.label(),
-            compression_label(app),
-            if app.include_root {
-                "root folder kept"
-            } else {
-                "contents only"
-            },
-            if app.overwrite {
-                "overwrite"
-            } else {
-                "new name if exists"
-            }
+        let path = truncate_middle(
+            &format!("{root}  →  {output}"),
+            inner.width.saturating_sub(5) as usize,
         );
-
-        if inner.height >= 2 {
-            let root = truncate_middle(&root, inner.width.saturating_sub(5) as usize);
-            let settings_len = settings.chars().count();
-            let output = truncate_middle(
-                &output,
-                (inner.width as usize)
-                    .saturating_sub(5 + settings_len + 3)
-                    .max(8),
-            );
-            vec![
-                Line::from(vec![
-                    Span::styled("ROOT ", Style::new().fg(ACCENT)),
-                    Span::styled(root, Style::new().fg(TEXT)),
-                ]),
-                Line::from(vec![
-                    Span::styled("OUT  ", Style::new().fg(ACCENT)),
-                    Span::styled(output, Style::new().fg(TEXT)),
-                    Span::styled("  ·  ", Style::new().fg(BORDER)),
-                    Span::styled(settings, Style::new().fg(MUTED)),
-                ]),
-            ]
-        } else {
-            let path = truncate_middle(
-                &format!("{root}  →  {output}"),
-                inner.width.saturating_sub(5) as usize,
-            );
-            vec![Line::from(vec![
-                Span::styled("DIR  ", Style::new().fg(ACCENT)),
-                Span::styled(path, Style::new().fg(TEXT)),
-            ])]
-        }
+        vec![Line::from(vec![
+            Span::styled("DIR  ", Style::new().fg(ACCENT)),
+            Span::styled(path, Style::new().fg(TEXT)),
+        ])]
     };
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1077,19 +1091,17 @@ fn bar_spans(ratio: f64, width: usize, color: Color) -> Vec<Span<'static>> {
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, ui: &UiState, area: Rect, wide: bool) {
-    let lines = if wide && ui.pane == Pane::Settings {
-        settings_footer(app, area)
+    let lines = if ui.pane == Pane::Settings {
+        settings_footer(app, ui, area, wide)
     } else {
         match app.phase {
             Phase::Indexing => {
-                let mut hints = vec![
+                let hints = vec![
                     ("p", if app.scan_paused { "resume" } else { "pause" }),
                     ("esc", "stop scan"),
                     ("q", "quit"),
+                    ("tab", "settings"),
                 ];
-                if wide {
-                    hints.push(("tab", "settings"));
-                }
                 vec![
                     hint_line(&hints),
                     Line::from(Span::styled(
@@ -1152,10 +1164,11 @@ fn draw_footer(frame: &mut Frame, app: &App, ui: &UiState, area: Rect, wide: boo
             Phase::Running => {
                 let path = app.output_dir.display().to_string();
                 let path_width = (area.width as usize).saturating_sub("Writing to ".len() + 1);
-                let mut hints = vec![("esc", "cancel current"), ("q", "cancel & quit")];
-                if wide {
-                    hints.push(("tab", "settings"));
-                }
+                let hints = vec![
+                    ("esc", if wide { "cancel current" } else { "cancel" }),
+                    ("q", "cancel & quit"),
+                    ("tab", "settings"),
+                ];
                 vec![
                     hint_line(&hints),
                     Line::from(Span::styled(
@@ -1174,10 +1187,20 @@ fn draw_footer(frame: &mut Frame, app: &App, ui: &UiState, area: Rect, wide: boo
                         truncate_middle(&app.output_dir.display().to_string(), 80)
                     )
                 };
-                let mut hints = vec![("↑↓", "inspect"), ("enter", "select again"), ("q", "quit")];
-                if wide {
-                    hints.push(("tab", "settings"));
-                }
+                let hints = if wide {
+                    vec![
+                        ("↑↓", "inspect"),
+                        ("enter", "select again"),
+                        ("q", "quit"),
+                        ("tab", "settings"),
+                    ]
+                } else {
+                    vec![
+                        ("enter", "select again"),
+                        ("tab", "settings"),
+                        ("q", "quit"),
+                    ]
+                };
                 vec![
                     hint_line(&hints),
                     Line::from(Span::styled(summary, Style::new().fg(MUTED))),
@@ -1186,15 +1209,58 @@ fn draw_footer(frame: &mut Frame, app: &App, ui: &UiState, area: Rect, wide: boo
         }
     };
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::new().fg(MUTED))
-            .wrap(Wrap { trim: true }),
-        area,
-    );
+    // No wrapping: each line is truncated at the area width so the footer
+    // always stays within its two rows, even at 56 columns.
+    frame.render_widget(Paragraph::new(lines).style(Style::new().fg(MUTED)), area);
 }
 
-fn settings_footer(app: &App, area: Rect) -> Vec<Line<'static>> {
+fn settings_footer(app: &App, ui: &UiState, area: Rect, wide: bool) -> Vec<Line<'static>> {
+    if !wide {
+        let first = match app.phase {
+            Phase::Indexing => "↑↓ control · enter pause/resume · esc stop · q quit",
+            Phase::Selecting => "↑↓ control · ←→ value · enter activate · esc folders",
+            Phase::Running => "enter cancel · esc cancel · q cancel & quit",
+            Phase::Finished => "enter archive again · esc folders · q quit",
+        };
+        // The status panel is hidden on this tab, so its last line carries
+        // path errors and notices instead.
+        let second = if let Some(error) = &ui.error {
+            Line::from(Span::styled(
+                truncate_end(
+                    &format!("✕ {}: {}", error.field.label(), error.message),
+                    area.width as usize,
+                ),
+                Style::new().fg(DANGER),
+            ))
+        } else if let Some(notice) = &app.notice {
+            Line::from(Span::styled(
+                truncate_end(notice, area.width as usize),
+                Style::new().fg(WARNING),
+            ))
+        } else {
+            let text = match app.phase {
+                Phase::Indexing => {
+                    "Settings are read-only while the folder index is built.".to_owned()
+                }
+                Phase::Selecting => "tab also returns to the folder table.".to_owned(),
+                Phase::Running => {
+                    let path = app.output_dir.display().to_string();
+                    let path_width = (area.width as usize).saturating_sub("Writing to ".len() + 1);
+                    format!("Writing to {}", truncate_middle(&path, path_width))
+                }
+                Phase::Finished => format!("{} archived", app.done_count()),
+            };
+            Line::from(Span::styled(text, Style::new().fg(MUTED)))
+        };
+        return vec![
+            Line::from(Span::styled(
+                truncate_end(first, area.width as usize),
+                Style::new().fg(MUTED),
+            )),
+            second,
+        ];
+    }
+
     match app.phase {
         Phase::Indexing => vec![
             hint_line(&[
@@ -1636,7 +1702,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_layouts_keep_the_settings_rail_out() {
+    fn narrow_layouts_show_the_tabs_without_the_rail() {
         for (width, height) in [(89, 24), (90, 19)] {
             let mut app = app_in(Phase::Selecting);
             let mut ui = UiState::new();
@@ -1645,8 +1711,81 @@ mod tests {
             let screen = render_screen(&mut app, &mut ui, width, height);
 
             assert!(screen.contains("FOLDERS"));
-            assert!(!screen.contains("SETTINGS"));
+            assert!(screen.contains("SETTINGS"));
             assert!(!screen.contains("Keep folder name"));
         }
+    }
+
+    #[test]
+    fn narrow_folders_tab_at_the_minimum_size() {
+        let mut app = app_in(Phase::Selecting);
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+
+        let screen = render_screen(&mut app, &mut ui, 56, 16);
+
+        assert!(screen.contains("FOLDERS"));
+        assert!(screen.contains("SETTINGS"));
+        assert!(screen.contains("FOLDER"));
+        assert!(screen.contains("STATUS"));
+    }
+
+    #[test]
+    fn narrow_settings_tab_at_the_minimum_size() {
+        let mut app = app_in(Phase::Selecting);
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        ui.pane = Pane::Settings;
+        ui.error = Some(crate::ui::state::PathError {
+            field: PathField::Output,
+            message: "could not create /nope".to_owned(),
+        });
+
+        let screen = render_screen(&mut app, &mut ui, 56, 16);
+
+        for needle in [
+            "Format",
+            "Compress",
+            "Keep folder name",
+            "Overwrite existing",
+            "OUT",
+            "ROOT",
+            "Start archiving",
+            "could not create /nope",
+        ] {
+            assert!(screen.contains(needle), "missing {needle}");
+        }
+        assert!(!screen.contains(" STATUS "));
+        assert!(ui.folders_tab.width > 0);
+        assert!(ui.settings_tab.width > 0);
+        assert!(ui.settings_tab.x > ui.folders_tab.x);
+    }
+
+    #[test]
+    fn tab_switches_the_narrow_tabs() {
+        let mut app = app_in(Phase::Selecting);
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Tab), false);
+        assert_eq!(ui.pane, Pane::Settings);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Tab), false);
+        assert_eq!(ui.pane, Pane::Folders);
+    }
+
+    #[test]
+    fn d_focuses_the_output_input_in_narrow_mode() {
+        let mut app = app_in(Phase::Selecting);
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Char('d')), false);
+
+        assert_eq!(ui.pane, Pane::Settings);
+        assert_eq!(ui.focus.current(), Some(&Control::Output));
+        assert_eq!(ui.editing, Some(PathField::Output));
     }
 }

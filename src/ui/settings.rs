@@ -12,7 +12,7 @@ use ratatui_interact::components::{
 };
 
 use super::state::{ClickTarget, Control, Pane, PathError, PathField, UiState};
-use super::{ACCENT, BORDER, DANGER, HIGHLIGHT, MUTED, SUCCESS, TEXT, WARNING};
+use super::{ACCENT, BORDER, DANGER, HIGHLIGHT, MUTED, SUCCESS, TEXT, WARNING, truncate_middle};
 use crate::app::{App, Phase, UiAction};
 use crate::archive::{ArchiveFormat, Compression};
 
@@ -497,21 +497,34 @@ fn draw_path(
     } else {
         MUTED
     };
-    let style = InputStyle::default()
-        .text_fg(text_color)
-        .cursor_fg(if has_error { DANGER } else { ACCENT });
-    let region = Input::new(ui.input(field))
-        .with_border(false)
-        .style(style)
-        .render_stateful(frame, area);
-    if enabled {
-        ui.clicks.register(
-            region.area,
-            ClickTarget::Control(match field {
-                PathField::Output => Control::Output,
-                PathField::Root => Control::Root,
-            }),
+    let control = match field {
+        PathField::Output => Control::Output,
+        PathField::Root => Control::Root,
+    };
+
+    if editing {
+        let style = InputStyle::default()
+            .text_fg(text_color)
+            .cursor_fg(if has_error { DANGER } else { ACCENT });
+        let region = Input::new(ui.input(field))
+            .with_border(false)
+            .style(style)
+            .render_stateful(frame, area);
+        if enabled {
+            ui.clicks
+                .register(region.area, ClickTarget::Control(control));
+        }
+    } else {
+        // Unfocused paths keep both ends visible with middle truncation; the
+        // crate input would show only the tail around the end cursor.
+        let text = truncate_middle(ui.input(field).text(), area.width as usize);
+        frame.render_widget(
+            Paragraph::new(Span::styled(text, Style::new().fg(text_color))),
+            area,
         );
+        if enabled {
+            ui.clicks.register(area, ClickTarget::Control(control));
+        }
     }
 }
 

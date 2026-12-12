@@ -1,5 +1,6 @@
 //! Interaction state for the TUI: pane, control focus, and click regions.
 
+use ratatui::layout::Rect;
 use ratatui_interact::components::input::InputState;
 use ratatui_interact::state::FocusManager;
 use ratatui_interact::traits::ClickRegionRegistry;
@@ -87,12 +88,17 @@ fn controls_for(phase: Phase) -> &'static [Control] {
 /// Everything the interface needs beyond the domain state in [`App`].
 pub struct UiState {
     pub pane: Pane,
+    /// Whether the last known terminal size used the wide layout.
+    pub wide: bool,
     pub focus: FocusManager<Control>,
     pub clicks: ClickRegionRegistry<ClickTarget>,
     pub output_input: InputState,
     pub root_input: InputState,
     pub editing: Option<PathField>,
     pub error: Option<PathError>,
+    /// Header tab rectangles from the last narrow draw (mouse lands in issue 05).
+    pub folders_tab: Rect,
+    pub settings_tab: Rect,
     last_phase: Option<Phase>,
     last_control: Option<Control>,
 }
@@ -101,12 +107,15 @@ impl UiState {
     pub fn new() -> Self {
         Self {
             pane: Pane::Folders,
+            wide: true,
             focus: FocusManager::new(),
             clicks: ClickRegionRegistry::new(),
             output_input: InputState::empty(),
             root_input: InputState::empty(),
             editing: None,
             error: None,
+            folders_tab: Rect::default(),
+            settings_tab: Rect::default(),
             last_phase: None,
             last_control: None,
         }
@@ -220,6 +229,13 @@ impl UiState {
             Some(control) if controls.contains(&control) => self.focus.set(control),
             Some(_) => self.pane = Pane::Folders,
             None => {}
+        }
+
+        // Narrow terminals hide the status panel on the SETTINGS tab, so leaving
+        // Selecting switches back to FOLDERS to keep progress visible. Wide
+        // terminals keep the pane whenever the focused control survives.
+        if !self.wide && self.last_phase == Some(Phase::Selecting) && phase != Phase::Selecting {
+            self.pane = Pane::Folders;
         }
 
         if phase != Phase::Selecting {
@@ -342,6 +358,33 @@ mod tests {
         ui.rebuild_focus(Phase::Running);
 
         assert_eq!(ui.pane, Pane::Folders);
+        assert_eq!(ui.focus.current(), Some(&Control::PrimaryAction));
+    }
+
+    #[test]
+    fn narrow_phase_change_leaving_selecting_returns_to_the_table() {
+        let mut ui = UiState::new();
+        ui.wide = false;
+        ui.rebuild_focus(Phase::Selecting);
+        ui.focus_control(Control::PrimaryAction);
+        ui.pane = Pane::Settings;
+
+        ui.rebuild_focus(Phase::Running);
+
+        assert_eq!(ui.pane, Pane::Folders);
+        assert_eq!(ui.focus.current(), Some(&Control::PrimaryAction));
+    }
+
+    #[test]
+    fn wide_phase_change_keeps_a_surviving_control_in_the_pane() {
+        let mut ui = UiState::new();
+        ui.rebuild_focus(Phase::Selecting);
+        ui.focus_control(Control::PrimaryAction);
+        ui.pane = Pane::Settings;
+
+        ui.rebuild_focus(Phase::Indexing);
+
+        assert_eq!(ui.pane, Pane::Settings);
         assert_eq!(ui.focus.current(), Some(&Control::PrimaryAction));
     }
 
