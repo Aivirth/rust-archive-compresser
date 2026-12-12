@@ -1,10 +1,4 @@
 //! Interaction state for the TUI: pane, control focus, and click regions.
-//!
-//! The items here are wired into rendering and input handling in issue 02 and
-//! later, so most of them are still unused in issue 01.
-// TODO(issue 02): remove `dead_code` once the Settings pane uses this module.
-
-#![allow(dead_code)]
 
 use ratatui_interact::state::FocusManager;
 use ratatui_interact::traits::ClickRegionRegistry;
@@ -34,12 +28,10 @@ pub enum Control {
 }
 
 /// Something the mouse can point at.
+///
+/// Issue 05 adds the header tabs, table rows, and row markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickTarget {
-    FoldersTab,
-    SettingsTab,
-    Row(usize),
-    Marker(usize),
     Control(Control),
 }
 
@@ -93,10 +85,19 @@ impl UiState {
     }
 
     pub fn toggle_pane(&mut self) {
-        self.pane = match self.pane {
-            Pane::Folders => Pane::Settings,
-            Pane::Settings => Pane::Folders,
-        };
+        match self.pane {
+            Pane::Folders => {
+                self.pane = Pane::Settings;
+                match self.last_control {
+                    Some(control) => self.focus_control(control),
+                    None => {
+                        self.focus.first();
+                        self.remember_focus();
+                    }
+                }
+            }
+            Pane::Settings => self.pane = Pane::Folders,
+        }
     }
 
     /// Focus `control` when the current phase offers it.
@@ -176,6 +177,31 @@ mod tests {
         assert_eq!(ui.pane, Pane::Settings);
         ui.toggle_pane();
         assert_eq!(ui.pane, Pane::Folders);
+    }
+
+    #[test]
+    fn entering_the_pane_restores_the_last_control() {
+        let mut ui = UiState::new();
+        ui.rebuild_focus(Phase::Selecting);
+        ui.focus_control(Control::Overwrite);
+        ui.toggle_pane();
+        ui.toggle_pane();
+
+        ui.toggle_pane();
+
+        assert_eq!(ui.pane, Pane::Settings);
+        assert_eq!(ui.focus.current(), Some(&Control::Overwrite));
+    }
+
+    #[test]
+    fn entering_the_pane_the_first_time_focuses_the_first_control() {
+        let mut ui = UiState::new();
+        ui.rebuild_focus(Phase::Selecting);
+
+        ui.toggle_pane();
+
+        assert_eq!(ui.pane, Pane::Settings);
+        assert_eq!(ui.focus.current(), Some(&Control::Format));
     }
 
     #[test]

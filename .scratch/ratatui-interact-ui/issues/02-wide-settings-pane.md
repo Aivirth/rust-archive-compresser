@@ -1,6 +1,6 @@
 # 02 — Wide settings pane with interactive controls
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: 01
 
@@ -71,3 +71,31 @@ current layout until issue 04.
 - Remove the temporary `#![allow(dead_code)]` from `src/ui/state.rs`.
 - Keep the existing palette and table/status drawing.
 - Do not implement mouse handling yet.
+
+## Comments
+
+Landed `src/ui/layout.rs` (pure planner, wide at `>= 90 x 20`) and
+`src/ui/settings.rs` (bordered 32-column rail, seven rows). The rail uses the
+crate's `Button` for the segmented Format/Compress rows and the action row, and
+`CheckBox` for the two toggles; paths stay read-only truncated text until issue
+03. `ClickTarget` is narrowed to `Control` and the temporary
+`#![allow(dead_code)]` is gone.
+
+`App::UiAction`/`App::apply_action` now own the settings and action transitions;
+the existing `f`/`c`/`b`/`o`/`space`/`p`/`esc`/`enter` branches route through it,
+so pane and hotkeys share one behaviour path. Event routing sends keys to the
+path editor first, then `ctrl-c`/`q` to `App`, then (wide only) `Tab`/`BackTab`,
+then the settings handler or `App::handle_key`.
+
+Wide header keeps the title plus `ROOT`/`OUT` and drops the settings summary;
+the footer gains `tab settings` on table focus and pane-specific hints on the
+Settings pane. Narrow rendering is untouched until issue 04.
+
+One deviation: `UiState::toggle_pane` now restores `last_control` or focuses the
+first control when entering Settings, instead of leaving the focus untouched;
+`sync_phase` still rebuilds and records the focus on phase changes.
+
+Verification: `cargo test` (49 passed; new layout boundary, row placement,
+`TestBackend` 90x20 Selecting/Finished, narrow rail-absence, and keyboard
+pane-operation tests), `cargo clippy --all-targets -- -D warnings`,
+`cargo fmt --check`.

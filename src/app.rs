@@ -129,6 +129,22 @@ pub struct PathEditor {
     pub error: Option<String>,
 }
 
+/// A settings change requested by the interface.
+///
+/// Path actions are added in issue 03, once the inline inputs exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiAction {
+    SetFormat(ArchiveFormat),
+    SetCompression(Compression),
+    ToggleIncludeRoot,
+    ToggleOverwrite,
+    Start,
+    Cancel,
+    ToggleScanPause,
+    StopScan,
+    ResetForSelection,
+}
+
 impl PathEditor {
     fn new(target: PathTarget, value: &str) -> Self {
         let input = value.chars().collect::<Vec<_>>();
@@ -379,6 +395,65 @@ impl App {
         self.poll_archive();
     }
 
+    /// Apply a settings or action request from the interface.
+    ///
+    /// Informational results are stored in [`App::notice`]; `Err` is reserved
+    /// for path changes, which arrive in issue 03.
+    pub fn apply_action(&mut self, action: UiAction) -> Result<()> {
+        match action {
+            UiAction::SetFormat(format) => {
+                if self.phase == Phase::Selecting {
+                    self.format = format;
+                    self.notice = None;
+                }
+            }
+            UiAction::SetCompression(compression) => {
+                if self.phase != Phase::Selecting {
+                    return Ok(());
+                }
+                if self.format == ArchiveFormat::Zip {
+                    self.compression = compression;
+                    self.notice = None;
+                } else {
+                    self.notice = Some(
+                        "Compression applies to ZIP only; tar.gz always uses gzip.".to_owned(),
+                    );
+                }
+            }
+            UiAction::ToggleIncludeRoot => {
+                if self.phase == Phase::Selecting {
+                    self.include_root = !self.include_root;
+                    self.notice = None;
+                }
+            }
+            UiAction::ToggleOverwrite => {
+                if self.phase == Phase::Selecting {
+                    self.overwrite = !self.overwrite;
+                    self.notice = None;
+                }
+            }
+            UiAction::Start => {
+                if self.phase == Phase::Selecting {
+                    self.start_run();
+                }
+            }
+            UiAction::Cancel => {
+                if self.phase == Phase::Running {
+                    self.request_cancel(false);
+                }
+            }
+            UiAction::ToggleScanPause => self.toggle_scan_pause(),
+            UiAction::StopScan => self.request_scan_interrupt(),
+            UiAction::ResetForSelection => {
+                if self.phase == Phase::Finished {
+                    self.reset_for_selection();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
@@ -408,8 +483,12 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('p') | KeyCode::Char(' ') => self.toggle_scan_pause(),
-            KeyCode::Esc => self.request_scan_interrupt(),
+            KeyCode::Char('p') | KeyCode::Char(' ') => {
+                let _ = self.apply_action(UiAction::ToggleScanPause);
+            }
+            KeyCode::Esc => {
+                let _ = self.apply_action(UiAction::StopScan);
+            }
             _ => {}
         }
     }
@@ -519,31 +598,23 @@ impl App {
                 self.notice = None;
             }
             KeyCode::Char('f') => {
-                self.format = self.format.next();
-                self.notice = None;
+                let _ = self.apply_action(UiAction::SetFormat(self.format.next()));
             }
             KeyCode::Char('c') => {
-                if self.format == ArchiveFormat::Zip {
-                    self.compression = self.compression.next();
-                    self.notice = None;
-                } else {
-                    self.notice = Some(
-                        "Compression applies to ZIP only; tar.gz always uses gzip.".to_owned(),
-                    );
-                }
+                let _ = self.apply_action(UiAction::SetCompression(self.compression.next()));
             }
             KeyCode::Char('b') => {
-                self.include_root = !self.include_root;
-                self.notice = None;
+                let _ = self.apply_action(UiAction::ToggleIncludeRoot);
             }
             KeyCode::Char('o') => {
-                self.overwrite = !self.overwrite;
-                self.notice = None;
+                let _ = self.apply_action(UiAction::ToggleOverwrite);
             }
             KeyCode::Char('d') => self.open_path_editor(PathTarget::Output),
             KeyCode::Char('r') => self.open_path_editor(PathTarget::Root),
             KeyCode::Char('s') => self.resume_scan(),
-            KeyCode::Enter => self.start_run(),
+            KeyCode::Enter => {
+                let _ = self.apply_action(UiAction::Start);
+            }
             _ => {}
         }
     }
@@ -741,7 +812,9 @@ impl App {
 
     fn handle_running_key(&mut self, key: KeyEvent, ctrl_c: bool) {
         match key.code {
-            KeyCode::Esc => self.request_cancel(false),
+            KeyCode::Esc => {
+                let _ = self.apply_action(UiAction::Cancel);
+            }
             KeyCode::Char('q') => self.request_cancel(true),
             KeyCode::Char('c') if ctrl_c => self.request_cancel(true),
             _ => {}
@@ -763,7 +836,9 @@ impl App {
                     self.set_cursor(self.folders.len() - 1);
                 }
             }
-            KeyCode::Enter => self.reset_for_selection(),
+            KeyCode::Enter => {
+                let _ = self.apply_action(UiAction::ResetForSelection);
+            }
             _ => {}
         }
     }
@@ -1483,5 +1558,83 @@ mod tests {
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(names, ["notes"]);
+    }
+
+    fn app_in(phase: Phase) -> App {
+        let mut app = App::new(
+            PathBuf::from("/tmp/archive-compresser-test-root"),
+            PathBuf::from("/tmp/archive-compresser-test-root/archives"),
+            Vec::new(),
+            Settings {
+                format: ArchiveFormat::Zip,
+                compression: Compression::Deflate,
+                overwrite: false,
+                include_root: true,
+            },
+        )
+        .unwrap();
+        app.shutdown();
+        app.phase = phase;
+        app
+    }
+
+    #[test]
+    fn settings_actions_only_apply_while_selecting() {
+        let mut app = app_in(Phase::Selecting);
+
+        app.apply_action(UiAction::SetFormat(ArchiveFormat::TarGz))
+            .unwrap();
+        assert_eq!(app.format, ArchiveFormat::TarGz);
+
+        app.apply_action(UiAction::ToggleIncludeRoot).unwrap();
+        assert!(!app.include_root);
+        app.apply_action(UiAction::ToggleOverwrite).unwrap();
+        assert!(app.overwrite);
+
+        app.phase = Phase::Running;
+        app.apply_action(UiAction::SetFormat(ArchiveFormat::Zip))
+            .unwrap();
+        app.apply_action(UiAction::ToggleIncludeRoot).unwrap();
+        assert_eq!(app.format, ArchiveFormat::TarGz);
+        assert!(!app.include_root);
+    }
+
+    #[test]
+    fn compression_applies_to_zip_only() {
+        let mut app = app_in(Phase::Selecting);
+
+        app.apply_action(UiAction::SetCompression(Compression::Store))
+            .unwrap();
+        assert_eq!(app.compression, Compression::Store);
+
+        app.apply_action(UiAction::SetFormat(ArchiveFormat::TarGz))
+            .unwrap();
+        app.apply_action(UiAction::SetCompression(Compression::Deflate))
+            .unwrap();
+        assert_eq!(app.compression, Compression::Store);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("tar.gz"))
+        );
+    }
+
+    #[test]
+    fn start_without_selection_keeps_selecting_with_a_notice() {
+        let mut app = app_in(Phase::Selecting);
+
+        app.apply_action(UiAction::Start).unwrap();
+
+        assert_eq!(app.phase, Phase::Selecting);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn reset_returns_finished_to_selecting() {
+        let mut app = app_in(Phase::Finished);
+
+        app.apply_action(UiAction::ResetForSelection).unwrap();
+
+        assert_eq!(app.phase, Phase::Selecting);
     }
 }

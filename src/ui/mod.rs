@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::cursor;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Wrap};
@@ -19,9 +19,11 @@ use ratatui::{Frame, Terminal};
 use crate::app::{App, Folder, PathTarget, Phase, Status};
 use crate::archive::ArchiveFormat;
 
+mod layout;
+mod settings;
 mod state;
 
-use state::UiState;
+use state::{Pane, UiState};
 
 const ACCENT: Color = Color::Rgb(94, 234, 212);
 const TEXT: Color = Color::Rgb(228, 228, 231);
@@ -98,7 +100,13 @@ fn event_loop(
 
         if event::poll(TICK).context("could not poll terminal events")? {
             match event::read().context("could not read terminal event")? {
-                Event::Key(key) => app.handle_key(key),
+                Event::Key(key) => {
+                    let size = terminal
+                        .size()
+                        .context("could not read the terminal size")?;
+                    let wide = layout::is_wide(size.width, size.height);
+                    handle_key(app, ui, key, wide);
+                }
                 Event::Mouse(_) => {}
                 _ => {}
             }
@@ -108,8 +116,38 @@ fn event_loop(
     Ok(())
 }
 
-fn draw(frame: &mut Frame, app: &mut App, _ui: &mut UiState) {
+fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent, wide: bool) {
+    if key.kind != KeyEventKind::Press {
+        return;
+    }
+
+    if app.path_editor.is_some() {
+        app.handle_key(key);
+        return;
+    }
+
+    let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl_c || key.code == KeyCode::Char('q') {
+        app.handle_key(key);
+        return;
+    }
+
+    if wide && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        ui.toggle_pane();
+        return;
+    }
+
+    if wide && ui.pane == Pane::Settings {
+        settings::handle_key(app, ui, key);
+        return;
+    }
+
+    app.handle_key(key);
+}
+
+fn draw(frame: &mut Frame, app: &mut App, ui: &mut UiState) {
     let area = frame.area();
+    ui.clicks.clear();
     if area.width < 56 || area.height < 16 {
         let message = Paragraph::new(vec![
             Line::from(Span::styled(
@@ -134,19 +172,20 @@ fn draw(frame: &mut Frame, app: &mut App, _ui: &mut UiState) {
         return;
     }
 
-    let header_height = if area.height >= 20 { 4 } else { 3 };
-    let [header, table, status, footer] = Layout::vertical([
-        Constraint::Length(header_height),
-        Constraint::Min(4),
-        Constraint::Length(5),
-        Constraint::Length(2),
-    ])
-    .areas(area);
+    let plan = layout::plan(area);
+    debug_assert_eq!(plan.content.width, plan.table.width + plan.settings.width);
+    debug_assert_eq!(plan.content.height, plan.table.height);
+    if !plan.wide && ui.pane == Pane::Settings {
+        ui.pane = Pane::Folders;
+    }
 
-    draw_header(frame, app, header);
-    draw_table(frame, app, table);
-    draw_status(frame, app, status);
-    draw_footer(frame, app, footer);
+    draw_header(frame, app, plan.header, plan.wide);
+    draw_table(frame, app, ui, plan.table);
+    if plan.wide {
+        settings::draw(frame, app, ui, plan.settings);
+    }
+    draw_status(frame, app, plan.status);
+    draw_footer(frame, app, ui, plan.footer, plan.wide);
     if app.path_editor.is_some() {
         draw_path_editor(frame, app, area);
     }
@@ -239,7 +278,7 @@ fn draw_path_editor(frame: &mut Frame, app: &App, area: Rect) {
     frame.set_cursor_position((inner.x + 2 + (editor.cursor - start) as u16, inner.y + 2));
 }
 
-fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_header(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
     let title = Line::from(vec![
         Span::styled(
             " ARCHIVER ",
@@ -265,58 +304,78 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
 
     let root = app.root.display().to_string();
     let output = app.output_dir.display().to_string();
-    let settings = format!(
-        "{} · {} · {} · {}",
-        app.format.label(),
-        compression_label(app),
-        if app.include_root {
-            "root folder kept"
-        } else {
-            "contents only"
-        },
-        if app.overwrite {
-            "overwrite"
-        } else {
-            "new name if exists"
-        }
-    );
 
-    let lines = if inner.height >= 2 {
-        let root = truncate_middle(&root, inner.width.saturating_sub(5) as usize);
-        let settings_len = settings.chars().count();
-        let output = truncate_middle(
-            &output,
-            (inner.width as usize)
-                .saturating_sub(5 + settings_len + 3)
-                .max(8),
-        );
+    let lines = if wide {
         vec![
             Line::from(vec![
                 Span::styled("ROOT ", Style::new().fg(ACCENT)),
-                Span::styled(root, Style::new().fg(TEXT)),
+                Span::styled(
+                    truncate_middle(&root, inner.width.saturating_sub(5) as usize),
+                    Style::new().fg(TEXT),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("OUT  ", Style::new().fg(ACCENT)),
-                Span::styled(output, Style::new().fg(TEXT)),
-                Span::styled("  ·  ", Style::new().fg(BORDER)),
-                Span::styled(settings, Style::new().fg(MUTED)),
+                Span::styled(
+                    truncate_middle(&output, inner.width.saturating_sub(5) as usize),
+                    Style::new().fg(TEXT),
+                ),
             ]),
         ]
     } else {
-        let path = truncate_middle(
-            &format!("{root}  →  {output}"),
-            inner.width.saturating_sub(5) as usize,
+        let settings = format!(
+            "{} · {} · {} · {}",
+            app.format.label(),
+            compression_label(app),
+            if app.include_root {
+                "root folder kept"
+            } else {
+                "contents only"
+            },
+            if app.overwrite {
+                "overwrite"
+            } else {
+                "new name if exists"
+            }
         );
-        vec![Line::from(vec![
-            Span::styled("DIR  ", Style::new().fg(ACCENT)),
-            Span::styled(path, Style::new().fg(TEXT)),
-        ])]
+
+        if inner.height >= 2 {
+            let root = truncate_middle(&root, inner.width.saturating_sub(5) as usize);
+            let settings_len = settings.chars().count();
+            let output = truncate_middle(
+                &output,
+                (inner.width as usize)
+                    .saturating_sub(5 + settings_len + 3)
+                    .max(8),
+            );
+            vec![
+                Line::from(vec![
+                    Span::styled("ROOT ", Style::new().fg(ACCENT)),
+                    Span::styled(root, Style::new().fg(TEXT)),
+                ]),
+                Line::from(vec![
+                    Span::styled("OUT  ", Style::new().fg(ACCENT)),
+                    Span::styled(output, Style::new().fg(TEXT)),
+                    Span::styled("  ·  ", Style::new().fg(BORDER)),
+                    Span::styled(settings, Style::new().fg(MUTED)),
+                ]),
+            ]
+        } else {
+            let path = truncate_middle(
+                &format!("{root}  →  {output}"),
+                inner.width.saturating_sub(5) as usize,
+            );
+            vec![Line::from(vec![
+                Span::styled("DIR  ", Style::new().fg(ACCENT)),
+                Span::styled(path, Style::new().fg(TEXT)),
+            ])]
+        }
     };
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
+fn draw_table(frame: &mut Frame, app: &mut App, ui: &UiState, area: Rect) {
     let compact = area.width < 74;
     let scanning = if app.phase == Phase::Indexing {
         app.folders
@@ -448,10 +507,15 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         ]
     };
 
+    let highlight = if ui.pane == Pane::Folders {
+        Style::new().bg(HIGHLIGHT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(TEXT)
+    };
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
-        .row_highlight_style(Style::new().bg(HIGHLIGHT).add_modifier(Modifier::BOLD))
+        .row_highlight_style(highlight)
         .highlight_symbol("▸ ");
 
     frame.render_stateful_widget(table, area, &mut app.table_state);
@@ -1078,94 +1142,113 @@ fn bar_spans(ratio: f64, width: usize, color: Color) -> Vec<Span<'static>> {
     spans
 }
 
-fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let lines = match app.phase {
-        Phase::Indexing => vec![
-            hint_line(&[
-                ("p", if app.scan_paused { "resume" } else { "pause" }),
-                ("esc", "stop scan"),
-                ("q", "quit"),
-            ]),
-            Line::from(Span::styled(
-                if app.scan_paused {
-                    "Scan paused — sizes found so far are kept"
-                } else if app.scan_interrupted {
-                    "Stopping the scan…"
-                } else {
-                    "Building the folder index…"
-                },
-                Style::new().fg(MUTED),
-            )),
-        ],
-        Phase::Selecting if area.width < 90 => {
-            let mut second = vec![
-                ("f", "format"),
-                ("c", "level"),
-                ("enter", "archive"),
-                ("q", "quit"),
-            ];
-            if app.has_unscanned() {
-                second.insert(2, ("s", "resume scan"));
+fn draw_footer(frame: &mut Frame, app: &App, ui: &UiState, area: Rect, wide: bool) {
+    let lines = if wide && ui.pane == Pane::Settings {
+        settings_footer(app, area)
+    } else {
+        match app.phase {
+            Phase::Indexing => {
+                let mut hints = vec![
+                    ("p", if app.scan_paused { "resume" } else { "pause" }),
+                    ("esc", "stop scan"),
+                    ("q", "quit"),
+                ];
+                if wide {
+                    hints.push(("tab", "settings"));
+                }
+                vec![
+                    hint_line(&hints),
+                    Line::from(Span::styled(
+                        if app.scan_paused {
+                            "Scan paused — sizes found so far are kept"
+                        } else if app.scan_interrupted {
+                            "Stopping the scan…"
+                        } else {
+                            "Building the folder index…"
+                        },
+                        Style::new().fg(MUTED),
+                    )),
+                ]
             }
-            vec![
-                hint_line(&[
-                    ("space", "toggle"),
-                    ("a/n", "all/none"),
-                    ("d", "output"),
-                    ("r", "root"),
-                ]),
-                hint_line(&second),
-            ]
-        }
-        Phase::Selecting => {
-            let mut second = vec![
-                ("f", "format"),
-                ("c", "compression"),
-                ("b", "root"),
-                ("o", "overwrite"),
-                ("enter", "archive"),
-                ("q", "quit"),
-            ];
-            if app.has_unscanned() {
-                second.insert(4, ("s", "resume scan"));
+            Phase::Selecting if area.width < 90 => {
+                let mut second = vec![
+                    ("f", "format"),
+                    ("c", "level"),
+                    ("enter", "archive"),
+                    ("q", "quit"),
+                ];
+                if app.has_unscanned() {
+                    second.insert(2, ("s", "resume scan"));
+                }
+                vec![
+                    hint_line(&[
+                        ("space", "toggle"),
+                        ("a/n", "all/none"),
+                        ("d", "output"),
+                        ("r", "root"),
+                    ]),
+                    hint_line(&second),
+                ]
             }
-            vec![
-                hint_line(&[
+            Phase::Selecting => {
+                let mut second = vec![
+                    ("f", "format"),
+                    ("c", "compression"),
+                    ("b", "root"),
+                    ("o", "overwrite"),
+                    ("enter", "archive"),
+                    ("q", "quit"),
+                ];
+                if app.has_unscanned() {
+                    second.insert(4, ("s", "resume scan"));
+                }
+                let mut first = vec![
                     ("space", "toggle"),
                     ("a", "all"),
                     ("n", "none"),
                     ("d", "output"),
                     ("r", "root"),
                     ("↑↓", "move"),
-                ]),
-                hint_line(&second),
-            ]
-        }
-        Phase::Running => {
-            let path = app.output_dir.display().to_string();
-            let path_width = (area.width as usize).saturating_sub("Writing to ".len() + 1);
-            vec![
-                hint_line(&[("esc", "cancel current"), ("q", "cancel & quit")]),
-                Line::from(Span::styled(
-                    format!("Writing to {}", truncate_middle(&path, path_width)),
-                    Style::new().fg(MUTED),
-                )),
-            ]
-        }
-        Phase::Finished => {
-            let summary = if area.width < 90 {
-                format!("{} archived", app.done_count())
-            } else {
-                format!(
-                    "{} archived to {}",
-                    app.done_count(),
-                    truncate_middle(&app.output_dir.display().to_string(), 80)
-                )
-            };
-            vec![
-                hint_line(&[("↑↓", "inspect"), ("enter", "select again"), ("q", "quit")]),
-                Line::from(Span::styled(summary, Style::new().fg(MUTED))),
-            ]
+                ];
+                if wide {
+                    first.push(("tab", "settings"));
+                }
+                vec![hint_line(&first), hint_line(&second)]
+            }
+            Phase::Running => {
+                let path = app.output_dir.display().to_string();
+                let path_width = (area.width as usize).saturating_sub("Writing to ".len() + 1);
+                let mut hints = vec![("esc", "cancel current"), ("q", "cancel & quit")];
+                if wide {
+                    hints.push(("tab", "settings"));
+                }
+                vec![
+                    hint_line(&hints),
+                    Line::from(Span::styled(
+                        format!("Writing to {}", truncate_middle(&path, path_width)),
+                        Style::new().fg(MUTED),
+                    )),
+                ]
+            }
+            Phase::Finished => {
+                let summary = if area.width < 90 {
+                    format!("{} archived", app.done_count())
+                } else {
+                    format!(
+                        "{} archived to {}",
+                        app.done_count(),
+                        truncate_middle(&app.output_dir.display().to_string(), 80)
+                    )
+                };
+                let mut hints = vec![("↑↓", "inspect"), ("enter", "select again"), ("q", "quit")];
+                if wide {
+                    hints.push(("tab", "settings"));
+                }
+                vec![
+                    hint_line(&hints),
+                    Line::from(Span::styled(summary, Style::new().fg(MUTED))),
+                ]
+            }
         }
     };
 
@@ -1175,6 +1258,62 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             .wrap(Wrap { trim: true }),
         area,
     );
+}
+
+fn settings_footer(app: &App, area: Rect) -> Vec<Line<'static>> {
+    match app.phase {
+        Phase::Indexing => vec![
+            hint_line(&[
+                ("↑↓", "control"),
+                ("enter", "activate"),
+                ("esc", "stop scan"),
+                ("q", "quit"),
+            ]),
+            Line::from(Span::styled(
+                "Settings are read-only while the folder index is built.",
+                Style::new().fg(MUTED),
+            )),
+        ],
+        Phase::Selecting => vec![
+            hint_line(&[
+                ("↑↓", "control"),
+                ("←→", "value"),
+                ("enter", "activate"),
+                ("esc", "folders"),
+                ("q", "quit"),
+            ]),
+            Line::from(Span::styled(
+                "tab also returns to the folder table.",
+                Style::new().fg(MUTED),
+            )),
+        ],
+        Phase::Running => {
+            let path = app.output_dir.display().to_string();
+            let path_width = (area.width as usize).saturating_sub("Writing to ".len() + 1);
+            vec![
+                hint_line(&[
+                    ("enter", "cancel"),
+                    ("esc", "cancel"),
+                    ("q", "cancel & quit"),
+                ]),
+                Line::from(Span::styled(
+                    format!("Writing to {}", truncate_middle(&path, path_width)),
+                    Style::new().fg(MUTED),
+                )),
+            ]
+        }
+        Phase::Finished => vec![
+            hint_line(&[
+                ("enter", "archive again"),
+                ("esc", "folders"),
+                ("q", "quit"),
+            ]),
+            Line::from(Span::styled(
+                format!("{} archived", app.done_count()),
+                Style::new().fg(MUTED),
+            )),
+        ],
+    }
 }
 
 fn hint_line(hints: &[(&str, &str)]) -> Line<'static> {
@@ -1357,6 +1496,15 @@ fn truncate_left(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    use std::path::PathBuf;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use crate::app::Settings;
+    use crate::archive::Compression;
+    use crate::ui::state::Control;
+
     #[test]
     fn formats_human_sizes() {
         assert_eq!(human_bytes(0), "0 B");
@@ -1379,5 +1527,127 @@ mod tests {
         assert_eq!(truncate_end("abcdef", 4), "abc…");
         assert_eq!(truncate_middle("abcdefghij", 5), "ab…ij");
         assert_eq!(truncate_left("abcdefghij", 5), "…ghij");
+    }
+
+    fn app_in(phase: Phase) -> App {
+        let mut app = App::new(
+            PathBuf::from("/tmp/archive-compresser-ui-test-root"),
+            PathBuf::from("/tmp/archive-compresser-ui-test-root/archives"),
+            Vec::new(),
+            Settings {
+                format: ArchiveFormat::Zip,
+                compression: Compression::Deflate,
+                overwrite: false,
+                include_root: true,
+            },
+        )
+        .unwrap();
+        app.shutdown();
+        app.phase = phase;
+        app
+    }
+
+    fn render_screen(app: &mut App, ui: &mut UiState, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, app, ui))
+            .expect("draw should succeed");
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn wide_layout_draws_the_table_and_all_settings() {
+        let mut app = app_in(Phase::Selecting);
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+
+        let screen = render_screen(&mut app, &mut ui, 90, 20);
+
+        for needle in [
+            "FOLDERS",
+            "SETTINGS",
+            "Format",
+            "Compress",
+            "Keep folder name",
+            "Overwrite existing",
+            "OUT",
+            "ROOT",
+            "Start archiving",
+        ] {
+            assert!(screen.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn keyboard_can_operate_the_settings_pane() {
+        let mut app = app_in(Phase::Selecting);
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Tab), true);
+        assert_eq!(ui.pane, Pane::Settings);
+        assert_eq!(ui.focus.current(), Some(&Control::Format));
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Right), true);
+        assert_eq!(app.format, ArchiveFormat::TarGz);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Down), true);
+        assert_eq!(ui.focus.current(), Some(&Control::Compression));
+        handle_key(&mut app, &mut ui, key(KeyCode::Enter), true);
+        assert_eq!(app.compression, Compression::Deflate);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Down), true);
+        assert_eq!(ui.focus.current(), Some(&Control::KeepRoot));
+        handle_key(&mut app, &mut ui, key(KeyCode::Enter), true);
+        assert!(!app.include_root);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Down), true);
+        assert_eq!(ui.focus.current(), Some(&Control::Overwrite));
+        handle_key(&mut app, &mut ui, key(KeyCode::Enter), true);
+        assert!(app.overwrite);
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Down), true);
+        assert_eq!(ui.focus.current(), Some(&Control::PrimaryAction));
+        handle_key(&mut app, &mut ui, key(KeyCode::Enter), true);
+        assert_eq!(app.phase, Phase::Selecting);
+        assert!(app.notice.is_some());
+
+        handle_key(&mut app, &mut ui, key(KeyCode::Esc), true);
+        assert_eq!(ui.pane, Pane::Folders);
+    }
+
+    #[test]
+    fn finished_wide_layout_offers_archive_again() {
+        let mut app = app_in(Phase::Finished);
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+
+        let screen = render_screen(&mut app, &mut ui, 90, 20);
+
+        assert!(screen.contains("RESULTS"));
+        assert!(screen.contains("Archive again"));
+    }
+
+    #[test]
+    fn narrow_layouts_keep_the_settings_rail_out() {
+        for (width, height) in [(89, 24), (90, 19)] {
+            let mut app = app_in(Phase::Selecting);
+            let mut ui = UiState::new();
+            ui.sync_phase(&app);
+
+            let screen = render_screen(&mut app, &mut ui, width, height);
+
+            assert!(screen.contains("FOLDERS"));
+            assert!(!screen.contains("SETTINGS"));
+            assert!(!screen.contains("Keep folder name"));
+        }
     }
 }
