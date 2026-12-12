@@ -1,6 +1,6 @@
 # 05 — Mouse, tests, and documentation
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: 04
 
@@ -75,3 +75,37 @@ closes the test gaps, and updates the docs so the new UI is discoverable.
 - Do not add a snapshot crate or any new dev-dependency.
 - Manual smoke test in a real terminal: wide and narrow sizes, both tabs, path
   edit and commit, mouse click-away, wheel, and a full archive run.
+
+## Comments
+
+Mouse capture is enabled in `run()` and released on normal teardown, on both
+terminal-setup failure paths, and in the panic hook. `Event::Mouse` routes to
+`handle_mouse`: left clicks resolve through the per-frame click registry
+(marker regions registered before rows, header tabs registered in narrow
+mode, and every settings control including per-segment targets), and the
+wheel over the table moves the cursor three rows without changing pane focus
+or committing a path edit. Clicking away from an editing path commits first;
+an invalid path (or a reindexing commit) consumes the click and keeps focus.
+
+Row rectangles come from `visible_rows(inner, offset, total)`, derived from
+the table inner area, header row plus bottom margin, and
+`TableState::offset()` after rendering.
+
+One implementation note: segmented clicks register a distinct
+`ClickTarget::Segment(control, second)` so the clicked option can be chosen
+instead of merely toggling.
+
+Docs: README gained the settings-pane and mouse keys, layout rules for the
+90×20 breakpoint and 56×16 minimum, path commit semantics, a wide-layout
+screenshot showing the Settings pane, and the `src/ui/` file list.
+`GLOSSARY.md` already used Pane/Focus/Settings pane/Folder table
+consistently and needed no change. The ADR gained two consequences recording
+the wheel behaviour and control composition as implemented.
+
+Verification: `cargo test` (71 passed; new `visible_rows` offset tests and
+click-routing tests for marker-vs-row, row focus, segment choice, checkbox,
+narrow tabs, click-away commit, invalid-commit consumption, and wheel),
+`cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`. Also smoked
+the built binary under a PTY at 90×20: mouse capture enable/disable sequences
+present, clean exit on `q`, and an SGR mouse click on the `tar.gz` segment
+switched the header format.

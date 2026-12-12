@@ -31,5 +31,11 @@ keeps domain state and `UiState` owns interaction state.
   without touching `App`.
 - Mouse capture trades native drag-to-select for click support; Shift-drag
   remains the escape hatch.
+- Segmented rows are crate `Button`s in their toggle variant; checkboxes,
+  borderless path inputs, and action buttons come from the crate as well. The
+  folder table, status bar, and progress rendering stay custom.
+- The mouse wheel moves the folder cursor three rows per notch instead of
+  driving a separate scroll offset, so one cursor state drives table
+  scrolling regardless of which pane is focused.
 - The layout becomes responsive, so wide and narrow boundary cases need
   `TestBackend` smoke tests.

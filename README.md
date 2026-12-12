@@ -4,27 +4,33 @@ A small terminal UI that turns every **first-level folder** in a directory into
 its own archive, with live per-folder and overall progress.
 
 ```text
-╭ ARCHIVER  ZIP ───────────────────────────────────────────────────────────────╮
-│ROOT /home/me/Photos                                                          │
-│OUT  /home/me/Photos/archives  ·  ZIP · deflate · root folder kept · new name │
-╰──────────────────────────────────────────────────────────────────────────────╯
-╭ ARCHIVING  1/3 complete · ⠹ ──────────────────────────────────────────────────╮
-│     FOLDER                    FILES     SIZE       PROGRESS                  │
-│                                                                              │
-│  ●  camera-roll               1,248  4.20 GiB  ✓ done  3.84 GiB             │
-│▸ ●  screenshots                892  1.10 GiB  ███████░░░░░  62%              │
-│  ●  exports                     42  10.2 GiB  queued                         │
-╰──────────────────────────────────────────────────────────────────────────────╯
-╭ STATUS ──────────────────────────────────────────────────────────────────────╮
-│screenshots  █████████████████░░░░░░░░░  62%  700 MiB / 1.10 GiB  ETA 4s      │
-│all          █████████████░░░░░░░░░░░░░  46%  6.30 GiB / 14.1 GiB  ETA 9s     │
-│↳ screenshots/2026-11-18/desktop.png                                          │
-╰──────────────────────────────────────────────────────────────────────────────╯
+╭ ARCHIVER  ZIP ─────────────────────────────────────────────────────────────────────────╮
+│ROOT /home/me/Photos                                                                    │
+│OUT  /home/me/Photos/archives                                                           │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
+╭ FOLDERS  2 of 3 selected · 5.42 GiB ───────────────────╮╭ SETTINGS ────────────────────╮
+│   FOLDER                             PROGRESS          ││Format        ZIP     tar.gz  │
+│  ●  camera-roll                       ✓ done           ││Compress    deflate    store  │
+│▸ ●  screenshots                      █████░ 62%        ││[x] Keep folder name          │
+│  ●  exports                          queued            ││[ ] Overwrite existing        │
+│                                                        ││OUT       /home/me/Photos/arch…│
+│                                                        ││ROOT      /home/me/Photos     │
+│                                                        ││        Start archiving       │
+╰────────────────────────────────────────────────────────╯╰──────────────────────────────╯
+╭ STATUS ────────────────────────────────────────────────────────────────────────────────╮
+│SELECTED 2 of 3 folders  ·  5.42 GiB  ·  2 archives                                     │
+│↳ screenshots  ·  892 files  ·  1.10 GiB  ·  screenshots.zip                            │
+│ZIP · deflate · root folder kept · new name if exists                                   │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
 ## Features
 
 - Choose which first-level folders to archive (all are selected by default).
+- All archive settings — format, compression, root-folder handling, overwrite,
+  and the root/output paths — are visible, editable controls in a **Settings
+  pane**, with keyboard focus navigation and mouse support. Single-letter
+  shortcuts keep working as accelerators while the folder table is focused.
 - ZIP (deflate or store) and `.tar.gz` output.
 - Folder sizes are indexed up front in the background, so byte progress, speed
   and ETA stay meaningful. The index scan can be paused, resumed or interrupted.
@@ -105,10 +111,39 @@ until the scan resumes.
 | `c` | Toggle ZIP deflate/store |
 | `b` | Toggle including the folder name as the archive root |
 | `o` | Toggle overwrite |
-| `d` | Change the output folder for this session |
-| `r` | Change the root folder whose subfolders are listed |
+| `tab` | Show the Settings pane |
+| `d` | Focus the output-folder input in the Settings pane |
+| `r` | Focus the root-folder input in the Settings pane |
 | `enter` | Start archiving |
 | `q` / `ctrl-c` | Quit |
+
+### Settings pane
+
+| Key | Action |
+| --- | --- |
+| `tab` / `shift+tab` | Switch between the folder table and the Settings pane |
+| `↑` / `↓` | Move between controls (wrapping) |
+| `←` / `→` | Choose a segment in the format/compression rows |
+| `enter` / `space` | Toggle a checkbox, choose the other segment, commit a path, or run the action button |
+| `esc` | Return to the folder table (while indexing or archiving, `esc` still stops the scan or cancels the run) |
+
+Focusing a path input starts editing it: `←`/`→`, `Home`/`End`, `Backspace`,
+`Delete`, `ctrl-a`/`ctrl-e`, and `ctrl-u` edit the text (`q` types `q` instead
+of quitting). `enter` commits and stays on the row with the canonical path;
+`esc` reverts to the current path. Moving focus away with `↑`/`↓` or `tab`
+commits first — an invalid path keeps focus and shows the error. If a commit
+changes the eligible folders, the app reindexes and focus returns to the
+folder table.
+
+### Mouse
+
+Clicks work throughout: header tabs switch panes, a table row focuses the
+table and moves the cursor, the first four columns of a row toggle that
+folder's selection, and clicking a setting focuses and activates it (a
+segmented row chooses the clicked segment). Clicking away from a path input
+commits it first, exactly like `enter`. The mouse wheel over the folder table
+moves the cursor three rows per notch. Hold `Shift` while dragging to select
+text natively.
 
 ### While archiving
 
@@ -130,12 +165,19 @@ until the scan resumes.
 - The output folder is excluded from the folder list when it is a child of the
   target folder. If the output is nested deeper, its first-level ancestor is
   excluded to avoid archiving an archive that is being written.
-- Press `d` while choosing folders to edit the output path without restarting.
-  `~` and relative paths are accepted. If the new destination changes which
-  folders are eligible, the folder list is rescanned automatically.
-- Press `r` to change the root folder. The folder list is rescanned, and an
-  output folder that is still on its default `<root>/archives` path follows the
-  new root. A custom output location is left unchanged.
+- Terminals at least 90×20 wide show the folder table and the Settings pane
+  side by side. Smaller terminals use `FOLDERS` / `SETTINGS` tabs in the
+  header's top border: the Settings tab fills the content area and hides the
+  status panel (notices and path errors move to the footer's second line).
+  The smallest supported size is 56×16, where both tabs remain fully usable.
+- Press `d` while choosing folders to edit the output path in the Settings
+  pane, or `r` for the root path. `~` and relative paths are accepted; a
+  successful commit stores the canonical path. If the new path changes which
+  folders are eligible, the folder list is rescanned (reindexed) automatically
+  and focus returns to the folder table. An invalid path keeps the edited text
+  and shows the error without changing the app.
+- An output folder that is still on its default `<root>/archives` path follows
+  a new root. A custom output location is left unchanged.
 - By default an archive keeps the folder name as its root, e.g.
   `photos/day1.jpg` inside `photos.zip`. Use `--no-root` / `b` to flatten.
 - Empty directories are preserved.
@@ -160,7 +202,10 @@ The code is split into:
 - `src/app.rs` — selection/run state machine and worker message handling.
 - `src/scan.rs` — background folder-size indexer.
 - `src/archive.rs` — ZIP/tar.gz writers, progress reporting and cancellation.
-- `src/ui.rs` — ratatui drawing and terminal lifecycle.
+- `src/ui/mod.rs` — terminal lifecycle, event routing, and shared drawing.
+- `src/ui/state.rs` — pane/control focus, click regions, and path editing state.
+- `src/ui/layout.rs` — pure wide/narrow layout planner.
+- `src/ui/settings.rs` — Settings pane rendering and keyboard/mouse handling.
 
 ## License
 

@@ -55,11 +55,15 @@ pub struct PathError {
 }
 
 /// Something the mouse can point at.
-///
-/// Issue 05 adds the header tabs, table rows, and row markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickTarget {
+    FoldersTab,
+    SettingsTab,
+    Row(usize),
+    Marker(usize),
     Control(Control),
+    /// A segmented option; the flag is set for the second (right) option.
+    Segment(Control, bool),
 }
 
 static SELECTING_CONTROLS: [Control; 7] = [
@@ -96,9 +100,11 @@ pub struct UiState {
     pub root_input: InputState,
     pub editing: Option<PathField>,
     pub error: Option<PathError>,
-    /// Header tab rectangles from the last narrow draw (mouse lands in issue 05).
+    /// Header tab rectangles from the last narrow draw.
     pub folders_tab: Rect,
     pub settings_tab: Rect,
+    /// Folder-table area from the last draw that showed it (for the wheel).
+    pub table_area: Rect,
     last_phase: Option<Phase>,
     last_control: Option<Control>,
 }
@@ -116,6 +122,7 @@ impl UiState {
             error: None,
             folders_tab: Rect::default(),
             settings_tab: Rect::default(),
+            table_area: Rect::default(),
             last_phase: None,
             last_control: None,
         }

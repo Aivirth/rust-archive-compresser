@@ -512,21 +512,8 @@ impl App {
                 }
             }
             KeyCode::Char(' ') => {
-                if let Some(folder) = self.folders.get(self.cursor)
-                    && folder.status == Status::Waiting
-                {
-                    self.notice = Some(
-                        "This folder has not been scanned yet — press s to resume the scan."
-                            .to_owned(),
-                    );
-                    return;
-                }
-                if let Some(folder) = self.folders.get_mut(self.cursor)
-                    && folder.scan_error.is_none()
-                {
-                    folder.selected = !folder.selected;
-                    self.notice = None;
-                }
+                let index = self.cursor;
+                self.toggle_folder(index);
             }
             KeyCode::Char('a') => {
                 self.select_all(true);
@@ -703,6 +690,34 @@ impl App {
                 let _ = self.apply_action(UiAction::ResetForSelection);
             }
             _ => {}
+        }
+    }
+
+    /// Move the table cursor to `index` (used by mouse row clicks).
+    pub fn move_cursor_to(&mut self, index: usize) {
+        self.set_cursor(index);
+    }
+
+    /// Move the table cursor by `delta` rows (used by the mouse wheel).
+    pub fn move_cursor_by(&mut self, delta: isize) {
+        self.move_cursor(delta);
+    }
+
+    /// Toggle one folder's selection (used by `space` and marker clicks).
+    pub fn toggle_folder(&mut self, index: usize) {
+        if let Some(folder) = self.folders.get(index)
+            && folder.status == Status::Waiting
+        {
+            self.notice = Some(
+                "This folder has not been scanned yet — press s to resume the scan.".to_owned(),
+            );
+            return;
+        }
+        if let Some(folder) = self.folders.get_mut(index)
+            && folder.scan_error.is_none()
+        {
+            folder.selected = !folder.selected;
+            self.notice = None;
         }
     }
 

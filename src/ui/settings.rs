@@ -288,6 +288,67 @@ fn commit_path(app: &mut App, ui: &mut UiState, keep_editing: bool) -> bool {
     }
 }
 
+/// Commit an in-progress path edit before a mouse click is handled.
+/// Returns whether the click may continue to its target.
+pub fn commit_editing(app: &mut App, ui: &mut UiState) -> bool {
+    ui.editing.is_none() || commit_path(app, ui, false)
+}
+
+/// Activate a clicked settings control.
+///
+/// Segmented clicks choose the clicked segment; path clicks start editing;
+/// checkboxes toggle and action buttons run.
+pub fn handle_click(app: &mut App, ui: &mut UiState, target: ClickTarget) {
+    match target {
+        ClickTarget::Segment(Control::Format, second) => {
+            ui.pane = Pane::Settings;
+            ui.focus_control(Control::Format);
+            let format = if second {
+                ArchiveFormat::TarGz
+            } else {
+                ArchiveFormat::Zip
+            };
+            let _ = app.apply_action(UiAction::SetFormat(format));
+        }
+        ClickTarget::Segment(Control::Compression, second) => {
+            ui.pane = Pane::Settings;
+            ui.focus_control(Control::Compression);
+            if app.format == ArchiveFormat::Zip {
+                let compression = if second {
+                    Compression::Store
+                } else {
+                    Compression::Deflate
+                };
+                let _ = app.apply_action(UiAction::SetCompression(compression));
+            }
+        }
+        ClickTarget::Segment(control, _) => {
+            ui.pane = Pane::Settings;
+            ui.focus_control(control);
+        }
+        ClickTarget::Control(control) => {
+            ui.pane = Pane::Settings;
+            ui.focus_control(control);
+            match control {
+                Control::Output if app.phase == Phase::Selecting => {
+                    ui.start_editing(app, PathField::Output);
+                }
+                Control::Root if app.phase == Phase::Selecting => {
+                    ui.start_editing(app, PathField::Root);
+                }
+                Control::Output | Control::Root => {}
+                _ => activate(app, ui),
+            }
+            ui.sync_phase(app);
+        }
+        // Tabs and table rows are handled by the caller in `ui::handle_mouse`.
+        ClickTarget::FoldersTab
+        | ClickTarget::SettingsTab
+        | ClickTarget::Row(_)
+        | ClickTarget::Marker(_) => {}
+    }
+}
+
 fn control_enabled(app: &App, control: Control) -> bool {
     match control {
         Control::PrimaryAction | Control::SecondaryAction => true,
@@ -402,13 +463,13 @@ fn draw_segments(
     let [left, right] =
         Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(area);
 
-    for (rect, (label, selected)) in [left, right].into_iter().zip(options) {
+    for (index, (rect, (label, selected))) in [left, right].into_iter().zip(options).enumerate() {
         let state = ButtonState::toggled(selected);
         let region = Button::new(label, &state)
             .style(segment_style(row_focused))
             .render_stateful(rect, buf);
         ui.clicks
-            .register(region.area, ClickTarget::Control(control));
+            .register(region.area, ClickTarget::Segment(control, index == 1));
     }
 }
 

@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::cursor;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -23,7 +26,7 @@ mod layout;
 mod settings;
 mod state;
 
-use state::{Pane, PathField, UiState};
+use state::{ClickTarget, Control, Pane, PathField, UiState};
 
 const ACCENT: Color = Color::Rgb(94, 234, 212);
 const TEXT: Color = Color::Rgb(228, 228, 231);
@@ -43,8 +46,14 @@ pub fn run(mut app: App) -> Result<App> {
     enable_raw_mode().context("could not enable raw terminal mode")?;
 
     let mut stdout = io::stdout();
-    if let Err(error) = execute!(stdout, EnterAlternateScreen, cursor::Hide) {
+    if let Err(error) = execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        cursor::Hide
+    ) {
         let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), DisableMouseCapture);
         return Err(error).context("could not enter alternate screen");
     }
 
@@ -53,7 +62,12 @@ pub fn run(mut app: App) -> Result<App> {
         Ok(terminal) => terminal,
         Err(error) => {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+            let _ = execute!(
+                io::stdout(),
+                LeaveAlternateScreen,
+                DisableMouseCapture,
+                cursor::Show
+            );
             return Err(error).context("could not initialize terminal");
         }
     };
@@ -66,7 +80,12 @@ pub fn run(mut app: App) -> Result<App> {
     app.shutdown();
 
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        cursor::Show
+    );
     let _ = terminal.show_cursor();
 
     result?;
@@ -77,7 +96,12 @@ fn install_panic_hook() {
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            cursor::Show
+        );
         previous(info);
     }));
 }
@@ -110,7 +134,7 @@ fn event_loop(
                     let wide = layout::is_wide(size.width, size.height);
                     handle_key(app, ui, key, wide);
                 }
-                Event::Mouse(_) => {}
+                Event::Mouse(mouse) => handle_mouse(app, ui, mouse),
                 _ => {}
             }
         }
@@ -164,9 +188,84 @@ fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent, _wide: bool) {
     app.handle_key(key);
 }
 
+fn handle_mouse(app: &mut App, ui: &mut UiState, mouse: MouseEvent) {
+    match mouse.kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            // The wheel moves the table cursor three rows, which scrolls the
+            // view. It never changes pane focus and never commits an input.
+            let area = ui.table_area;
+            let inside = mouse.column >= area.x
+                && mouse.column < area.right()
+                && mouse.row >= area.y
+                && mouse.row < area.bottom();
+            if inside && matches!(app.phase, Phase::Selecting | Phase::Finished) {
+                let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                app.move_cursor_by(delta);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            let target = ui.clicks.handle_click(mouse.column, mouse.row).copied();
+
+            if let Some(field) = ui.editing {
+                let editing_control = match field {
+                    PathField::Output => Control::Output,
+                    PathField::Root => Control::Root,
+                };
+                if target == Some(ClickTarget::Control(editing_control)) {
+                    return;
+                }
+                // Clicking away commits first; an invalid path (or a commit
+                // that reindexes) keeps focus and consumes the click.
+                if !settings::commit_editing(app, ui) {
+                    return;
+                }
+            }
+
+            let Some(target) = target else {
+                return;
+            };
+            match target {
+                ClickTarget::FoldersTab => {
+                    if ui.pane == Pane::Settings {
+                        ui.toggle_pane();
+                    }
+                }
+                ClickTarget::SettingsTab => {
+                    if ui.pane == Pane::Folders {
+                        ui.toggle_pane();
+                        settings::start_editing_for_focus(app, ui);
+                    }
+                }
+                ClickTarget::Row(index) => {
+                    ui.pane = Pane::Folders;
+                    if matches!(app.phase, Phase::Selecting | Phase::Finished) {
+                        app.move_cursor_to(index);
+                    }
+                }
+                ClickTarget::Marker(index) => {
+                    ui.pane = Pane::Folders;
+                    if app.phase == Phase::Selecting {
+                        app.move_cursor_to(index);
+                        app.toggle_folder(index);
+                    }
+                }
+                ClickTarget::Control(_) | ClickTarget::Segment(_, _) => {
+                    settings::handle_click(app, ui, target);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn draw(frame: &mut Frame, app: &mut App, ui: &mut UiState) {
     let area = frame.area();
     ui.clicks.clear();
+    ui.table_area = Rect::default();
     if area.width < 56 || area.height < 16 {
         let message = Paragraph::new(vec![
             Line::from(Span::styled(
@@ -268,6 +367,9 @@ fn draw_header(frame: &mut Frame, app: &App, ui: &mut UiState, area: Rect, wide:
         ui.folders_tab = Rect::new(x, area.y, folders_width, 1);
         x += folders_width + 3;
         ui.settings_tab = Rect::new(x, area.y, settings_label.len() as u16, 1);
+        ui.clicks.register(ui.folders_tab, ClickTarget::FoldersTab);
+        ui.clicks
+            .register(ui.settings_tab, ClickTarget::SettingsTab);
     }
 
     let title = Line::from(title_spans);
@@ -315,7 +417,8 @@ fn draw_header(frame: &mut Frame, app: &App, ui: &mut UiState, area: Rect, wide:
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_table(frame: &mut Frame, app: &mut App, ui: &UiState, area: Rect) {
+fn draw_table(frame: &mut Frame, app: &mut App, ui: &mut UiState, area: Rect) {
+    ui.table_area = area;
     let compact = area.width < 74;
     let scanning = if app.phase == Phase::Indexing {
         app.folders
@@ -459,6 +562,38 @@ fn draw_table(frame: &mut Frame, app: &mut App, ui: &UiState, area: Rect) {
         .highlight_symbol("▸ ");
 
     frame.render_stateful_widget(table, area, &mut app.table_state);
+
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    for (index, rect) in visible_rows(inner, app.table_state.offset(), app.folders.len()) {
+        // The marker is registered before the row: the registry returns the
+        // first match, so clicks on the first four columns toggle instead of
+        // merely focusing the row.
+        let marker = Rect::new(rect.x, rect.y, rect.width.min(4), 1);
+        ui.clicks.register(marker, ClickTarget::Marker(index));
+        ui.clicks.register(rect, ClickTarget::Row(index));
+    }
+}
+
+/// Map visible table rows to their screen rectangles.
+///
+/// The table's inner area starts with the header row plus its one-row bottom
+/// margin, then `height` rows starting at the state's scroll offset.
+fn visible_rows(inner: Rect, offset: usize, total: usize) -> Vec<(usize, Rect)> {
+    let Some(rows_height) = inner.height.checked_sub(2) else {
+        return Vec::new();
+    };
+    (0..rows_height)
+        .filter_map(|row| {
+            let index = offset + row as usize;
+            (index < total)
+                .then_some((index, Rect::new(inner.x, inner.y + 2 + row, inner.width, 1)))
+        })
+        .collect()
 }
 
 fn table_title(app: &App) -> Line<'static> {
@@ -1504,7 +1639,7 @@ mod tests {
 
     use crate::app::Settings;
     use crate::archive::Compression;
-    use crate::ui::state::{Control, PathField};
+    use crate::ui::state::{ClickTarget, Control, PathField};
 
     #[test]
     fn formats_human_sizes() {
@@ -1773,6 +1908,230 @@ mod tests {
 
         handle_key(&mut app, &mut ui, key(KeyCode::Tab), false);
         assert_eq!(ui.pane, Pane::Folders);
+    }
+
+    fn mouse_app() -> (TempDir, App) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        let mut paths = Vec::new();
+        for name in ["alpha", "beta", "delta", "epsilon", "gamma"] {
+            let path = root.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            paths.push(path);
+        }
+        let mut app = App::new(
+            root.clone(),
+            temp.path().join("archives"),
+            paths,
+            Settings {
+                format: ArchiveFormat::Zip,
+                compression: Compression::Deflate,
+                overwrite: false,
+                include_root: true,
+            },
+        )
+        .unwrap();
+        app.shutdown();
+        app.phase = Phase::Selecting;
+        for folder in &mut app.folders {
+            folder.status = Status::Ready;
+            folder.selected = true;
+        }
+        (temp, app)
+    }
+
+    fn region_center(ui: &UiState, target: ClickTarget) -> (u16, u16) {
+        let area = ui
+            .clicks
+            .regions()
+            .iter()
+            .find(|region| region.data == target)
+            .unwrap_or_else(|| panic!("no region for {target:?}"))
+            .area;
+        (area.x + area.width / 2, area.y)
+    }
+
+    fn click(app: &mut App, ui: &mut UiState, column: u16, row: u16) {
+        handle_mouse(
+            app,
+            ui,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+    }
+
+    #[test]
+    fn visible_rows_follow_the_offset() {
+        let inner = Rect::new(1, 1, 50, 4);
+
+        let rows = visible_rows(inner, 0, 5);
+        assert_eq!(
+            rows.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(rows[0].1, Rect::new(1, 3, 50, 1));
+
+        let rows = visible_rows(inner, 3, 5);
+        assert_eq!(
+            rows.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [3, 4]
+        );
+
+        let rows = visible_rows(inner, 4, 5);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 4);
+    }
+
+    #[test]
+    fn marker_click_toggles_instead_of_only_focusing_the_row() {
+        let (_temp, mut app) = mouse_app();
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        render_screen(&mut app, &mut ui, 90, 20);
+
+        let (x, y) = region_center(&ui, ClickTarget::Marker(1));
+        click(&mut app, &mut ui, x, y);
+
+        assert!(!app.folders[1].selected);
+        assert_eq!(app.cursor, 1);
+        assert_eq!(ui.pane, Pane::Folders);
+    }
+
+    #[test]
+    fn row_click_moves_the_cursor_and_focuses_the_table() {
+        let (_temp, mut app) = mouse_app();
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        render_screen(&mut app, &mut ui, 90, 20);
+        ui.pane = Pane::Settings;
+
+        let (x, y) = region_center(&ui, ClickTarget::Row(2));
+        click(&mut app, &mut ui, x + 10, y);
+
+        assert_eq!(app.cursor, 2);
+        assert_eq!(ui.pane, Pane::Folders);
+        assert!(app.folders[2].selected);
+    }
+
+    #[test]
+    fn segment_click_chooses_the_clicked_option() {
+        let (_temp, mut app) = mouse_app();
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        render_screen(&mut app, &mut ui, 90, 20);
+
+        let (x, y) = region_center(&ui, ClickTarget::Segment(Control::Format, true));
+        click(&mut app, &mut ui, x, y);
+
+        assert_eq!(app.format, ArchiveFormat::TarGz);
+        assert_eq!(ui.pane, Pane::Settings);
+        assert_eq!(ui.focus.current(), Some(&Control::Format));
+    }
+
+    #[test]
+    fn checkbox_click_toggles_it() {
+        let (_temp, mut app) = mouse_app();
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        render_screen(&mut app, &mut ui, 90, 20);
+
+        let (x, y) = region_center(&ui, ClickTarget::Control(Control::KeepRoot));
+        click(&mut app, &mut ui, x, y);
+
+        assert!(!app.include_root);
+    }
+
+    #[test]
+    fn narrow_tab_clicks_switch_the_tab() {
+        let (_temp, mut app) = mouse_app();
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        render_screen(&mut app, &mut ui, 56, 16);
+
+        let (x, y) = region_center(&ui, ClickTarget::SettingsTab);
+        click(&mut app, &mut ui, x, y);
+        assert_eq!(ui.pane, Pane::Settings);
+
+        render_screen(&mut app, &mut ui, 56, 16);
+        let (x, y) = region_center(&ui, ClickTarget::FoldersTab);
+        click(&mut app, &mut ui, x, y);
+        assert_eq!(ui.pane, Pane::Folders);
+    }
+
+    #[test]
+    fn clicking_away_commits_a_valid_path_first() {
+        let (temp, mut app) = mouse_app();
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        render_screen(&mut app, &mut ui, 90, 20);
+        let (x, y) = region_center(&ui, ClickTarget::Control(Control::Overwrite));
+
+        ui.pane = Pane::Settings;
+        ui.focus_control(Control::Output);
+        ui.start_editing(&app, PathField::Output);
+        let target = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        ui.input_mut(PathField::Output)
+            .set_text(target.display().to_string());
+
+        click(&mut app, &mut ui, x, y);
+
+        assert_eq!(ui.editing, None);
+        assert_eq!(app.output_dir, std::fs::canonicalize(&target).unwrap());
+        assert!(app.overwrite);
+    }
+
+    #[test]
+    fn an_invalid_path_consumes_the_click() {
+        let (_temp, mut app) = mouse_app();
+        let output = app.output_dir.clone();
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        render_screen(&mut app, &mut ui, 90, 20);
+        let (x, y) = region_center(&ui, ClickTarget::Control(Control::Overwrite));
+
+        ui.pane = Pane::Settings;
+        ui.focus_control(Control::Output);
+        ui.start_editing(&app, PathField::Output);
+        ui.input_mut(PathField::Output).clear();
+
+        click(&mut app, &mut ui, x, y);
+
+        assert_eq!(ui.editing, Some(PathField::Output));
+        assert!(ui.error.is_some());
+        assert!(!app.overwrite);
+        assert_eq!(app.output_dir, output);
+    }
+
+    #[test]
+    fn wheel_over_the_table_moves_the_cursor_without_committing() {
+        let (_temp, mut app) = mouse_app();
+        let mut ui = UiState::new();
+        ui.sync_phase(&app);
+        render_screen(&mut app, &mut ui, 90, 20);
+        ui.pane = Pane::Settings;
+        ui.focus_control(Control::Output);
+        ui.start_editing(&app, PathField::Output);
+
+        let (column, row) = (ui.table_area.x + 5, ui.table_area.y + 2);
+        handle_mouse(
+            &mut app,
+            &mut ui,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+
+        assert_eq!(app.cursor, 3);
+        assert_eq!(ui.pane, Pane::Settings);
+        assert_eq!(ui.editing, Some(PathField::Output));
     }
 
     #[test]
