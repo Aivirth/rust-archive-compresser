@@ -1,6 +1,6 @@
 # 01 — Foundation: dependency, UiState, event plumbing
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: —
 
@@ -55,3 +55,18 @@ is removed in issue 02, so `-D warnings` stays green.
 - Keep the existing `PathEditor` and `PathTarget` in `app.rs`; issue 03 removes
   them.
 - Do not add the path inputs to `UiState` yet.
+
+## Comments
+
+Landed as `src/ui/mod.rs` + `src/ui/state.rs`, with `ratatui-interact 0.5.4`
+(default features off) in `Cargo.toml`. `run`/`event_loop`/`draw` now carry
+`&mut UiState`; `draw` ignores it and mouse capture stays off.
+
+`sync_phase(&App)` is a thin wrapper over `rebuild_focus(Phase)`, which lets the
+phase focus lists be tested without constructing an `App` (its `new` spawns a
+scan thread). Focus restore works as specified: a surviving `last_control` keeps
+focus, a lost one sends focus back to the table.
+
+Verification: `cargo test` (33 passed, 9 new in `ui::state`),
+`cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, and
+`cargo tree -d` (no duplicate `crossterm`/`ratatui`).

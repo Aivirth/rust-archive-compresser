@@ -19,6 +19,10 @@ use ratatui::{Frame, Terminal};
 use crate::app::{App, Folder, PathTarget, Phase, Status};
 use crate::archive::ArchiveFormat;
 
+mod state;
+
+use state::UiState;
+
 const ACCENT: Color = Color::Rgb(94, 234, 212);
 const TEXT: Color = Color::Rgb(228, 228, 231);
 const MUTED: Color = Color::Rgb(113, 113, 122);
@@ -53,7 +57,10 @@ pub fn run(mut app: App) -> Result<App> {
     };
     let _ = terminal.clear();
 
-    let result = event_loop(&mut terminal, &mut app);
+    let mut ui = UiState::new();
+    ui.sync_phase(&app);
+
+    let result = event_loop(&mut terminal, &mut app, &mut ui);
     app.shutdown();
 
     let _ = disable_raw_mode();
@@ -73,28 +80,35 @@ fn install_panic_hook() {
     }));
 }
 
-fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    ui: &mut UiState,
+) -> Result<()> {
     loop {
         app.on_tick();
+        ui.sync_phase(app);
         terminal
-            .draw(|frame| draw(frame, app))
+            .draw(|frame| draw(frame, app, ui))
             .context("could not draw terminal UI")?;
 
         if app.should_quit {
             break;
         }
 
-        if event::poll(TICK).context("could not poll terminal events")?
-            && let Event::Key(key) = event::read().context("could not read terminal event")?
-        {
-            app.handle_key(key);
+        if event::poll(TICK).context("could not poll terminal events")? {
+            match event::read().context("could not read terminal event")? {
+                Event::Key(key) => app.handle_key(key),
+                Event::Mouse(_) => {}
+                _ => {}
+            }
         }
     }
 
     Ok(())
 }
 
-fn draw(frame: &mut Frame, app: &mut App) {
+fn draw(frame: &mut Frame, app: &mut App, _ui: &mut UiState) {
     let area = frame.area();
     if area.width < 56 || area.height < 16 {
         let message = Paragraph::new(vec![
